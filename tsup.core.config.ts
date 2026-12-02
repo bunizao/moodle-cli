@@ -1,17 +1,21 @@
-import { defineConfig } from "tsup";
+import { defineConfig, type Options } from "tsup";
 
-// `moodle-cli/core`: dependencies stay external so the host bundles one copy of each.
-// Types come from tsconfig.core.json; tsup's own dts step does not run on TypeScript 7.
-export default defineConfig({
-  entry: { core: "src/core.ts" },
-  format: ["esm"],
+// `moodle-cli/core` and `moodle-cli/sign-in`: dependencies stay external so the host bundles one
+// copy of each. Core is runtime-neutral; sign-in reads browser cookie stores and spawns Chromium
+// and `okta`, so it targets Node. Types come from tsconfig.core.json and tsconfig.sign-in.json;
+// tsup's own dts step does not run on TypeScript 7.
+const shared: Options = {
+  format: "esm",
   target: "es2022",
-  platform: "neutral",
   bundle: true,
   clean: false,
   sourcemap: false,
   dts: false,
   splitting: false,
   outExtension: () => ({ js: ".js" }),
-  outDir: "dist/core",
-});
+};
+
+export default defineConfig([
+  { ...shared, entry: { core: "src/core.ts" }, platform: "neutral", outDir: "dist/core" },
+  { ...shared, entry: { "sign-in": "src/sign-in.ts" }, platform: "node", outDir: "dist/sign-in" },
+]);

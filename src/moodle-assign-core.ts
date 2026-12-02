@@ -587,3 +587,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function record(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
+
+/** A submission from local files; the CLI's client reads them, so only a Node host can serve it. */
+export interface SubmitLocalFilesRequest {
+  activityId: number;
+  /** Local paths; `~/` expands to the home directory. */
+  files: string[];
+  text?: string;
+  textFile?: string;
+  cwd?: string;
+  final?: boolean;
+  replace?: boolean;
+  acceptStatement?: boolean;
+  dryRun?: boolean;
+  onProgress?: (message: string) => void;
+}

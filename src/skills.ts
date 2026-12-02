@@ -4,7 +4,8 @@ import path from "node:path";
 import { agentFiles, writeAgentFiles, type AgentFilesOptions } from "@bunizao/cli-kit";
 import type { Command } from "commander";
 import { describeProgram } from "./command-contract.js";
-import { intents } from "./intent-contract.js";
+import { operationIntents } from "@bunizao/cli-kit/operations";
+import { moodleCatalog } from "./operations.js";
 import { VERSION } from "./version.js";
 
 export const SKILL_NAME = "moodle-cli";
@@ -106,7 +107,7 @@ export function skillFiles(program: Command): Record<string, string> {
       useWhen: USE_WHEN,
       title: "Moodle CLI",
       intro: INTRO,
-      intents,
+      intents: operationIntents(moodleCatalog.operations),
       mcpServer: "moodle",
       workflows: WORKFLOWS,
       rules: RULES,

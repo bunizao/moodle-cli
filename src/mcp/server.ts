@@ -1,5 +1,7 @@
 import { createIntentService } from "../intents.js";
-import { activitySchema, intentContracts, intentDescription, type ToolName } from "../intent-contract.js";
+import { toolDefinition } from "@bunizao/cli-kit/operations";
+import { activitySchema, intentContracts, type ToolName } from "../intent-contract.js";
+import { moodleCatalog } from "../operations.js";
 import { ReferenceError } from "../resolve.js";
 import { activityRow, stripEmpty } from "../results.js";
 import { z, ZodError } from "zod";
@@ -24,26 +26,15 @@ import {
 } from "./protocol.js";
 
 const RESULT_META = { cacheScope: "private" } as const;
-const READ_ONLY_ANNOTATIONS = {
-  readOnlyHint: true,
-  destructiveHint: false,
-  idempotentHint: true,
-  openWorldHint: true,
-} as const;
-// Submitting for grading cannot be undone and a second upload replaces files.
-const WRITE_ANNOTATIONS = {
-  readOnlyHint: false,
-  destructiveHint: true,
-  idempotentHint: false,
-  openWorldHint: true,
-} as const;
-const WRITE_TOOLS: ReadonlySet<string> = new Set<ToolName>(["submit"]);
+// Every tool reaches a Moodle site, so openWorldHint is true; submit is the one that writes.
+const WRITE_TOOLS: ReadonlySet<string> = new Set(moodleCatalog.operations.filter(op => op.mutates).map(op => op.name));
 
 const aliases: Partial<Record<string, ToolName>> = { get_overview: "home", list_courses: "units", get_course: "unit", get_activity: "item", get_grades: "grades", get_thread: "thread", get_file: "file" };
-export const TOOL_CATALOG = Object.entries(intentContracts).map(([name, contract]) => ({
-  name, description: intentDescription(name as ToolName),
-  inputSchema: compactSchema(z.toJSONSchema(contract.input, { io: "input" })), annotations: WRITE_TOOLS.has(name) ? WRITE_ANNOTATIONS : READ_ONLY_ANNOTATIONS,
-}));
+// Rendered from the Operation catalog that moodle-cli/core publishes, so unicorn lists the same tools.
+export const TOOL_CATALOG = moodleCatalog.operations.map(op => {
+  const { name, description, inputSchema, annotations } = toolDefinition(op, { openWorld: true });
+  return { name, description, inputSchema: compactSchema(inputSchema), annotations };
+});
 
 // Hosts draw icons in their own UI, so keep them out of the base tool catalog.
 const LISTED_TOOLS = TOOL_CATALOG.map(tool => ({ ...tool, icons: TOOL_ICONS[tool.name as ToolName] }));

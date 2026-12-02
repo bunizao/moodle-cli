@@ -3,21 +3,9 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import { UsageError } from "./errors.js";
-import type { SubmitFile } from "./moodle-assign-core.js";
+import type { SubmitFile, SubmitLocalFilesRequest } from "./moodle-assign-core.js";
 
-export interface SubmitLocalFilesRequest {
-  activityId: number;
-  /** Local paths; `~/` expands to the home directory. */
-  files: string[];
-  text?: string;
-  textFile?: string;
-  cwd?: string;
-  final?: boolean;
-  replace?: boolean;
-  acceptStatement?: boolean;
-  dryRun?: boolean;
-  onProgress?: (message: string) => void;
-}
+export type { SubmitLocalFilesRequest };
 
 export function resolveSubmissionPath(given: string, cwd = process.cwd()): string {
   return path.resolve(cwd, given.startsWith("~/") ? path.join(homedir(), given.slice(2)) : given);
