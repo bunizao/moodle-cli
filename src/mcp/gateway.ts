@@ -1,7 +1,6 @@
 import { parse } from "node-html-parser";
 
-import type { SubmissionReceipt } from "../moodle-assign-core.js";
-import type { SubmitLocalFilesRequest } from "../submit.js";
+import type { SubmissionReceipt, SubmitLocalFilesRequest } from "../moodle-assign-core.js";
 import type {
   Activity,
   ActivityDetail,

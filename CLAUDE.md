@@ -60,6 +60,8 @@ Request: `POST /lib/ajax/service.php?sesskey={sesskey}&info={function}` with bod
 - **formatters.ts**, **terminal-table.ts** — human output; every command also takes `--json`.
 - **config.ts**, **url-resolver.ts** — resolve and persist `base_url`; `MOODLE_BASE_URL` overrides.
 - **command-contract.ts** — reflects the Commander tree into a machine-readable description, which is what `skills.ts` generates agent manifests from. Adding a command changes generated output, so regenerate rather than hand-editing.
+- **operations.ts** — the Operation catalog (`moodleCatalog`) that `moodle-cli/core` exports for unicorn (its ADR-0054): `intent-contract.ts` schemas and prose plus positional args, `mutates`/`needsLocalFilesystem`, and a handler over a `MoodleGateway`. The MCP tool list and the skill table render from it.
+- **core.ts** / **sign-in.ts** — the published entry points: `moodle-cli/core` is runtime-neutral (client, gateway, catalog, mobile-token exchange); `moodle-cli/sign-in` is the Node sign-in chain (env, cache, browser cookies, Okta, CDP).
 
 Modules ending in `-core.ts` are the runtime-neutral half of a feature. Put logic there when the Worker needs it too; keep Node-only concerns (fs, child_process, keychain) in the sibling file.
 

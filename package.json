@@ -12,6 +12,10 @@
       "types": "./dist/core/types/core.d.ts",
       "import": "./dist/core/core.js"
     },
+    "./sign-in": {
+      "types": "./dist/sign-in/types/sign-in.d.ts",
+      "import": "./dist/sign-in/sign-in.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -25,7 +29,7 @@
     "build:worker": "tsup --config tsup.worker.config.ts && node scripts/check-worker-bundle.mjs",
     "bin:smoke": "bun scripts/smoke-standalone.mjs",
     "check": "tsc --noEmit",
-    "pack:check": "npm pack --dry-run --json | node -e \"let data = ''; process.stdin.on('data', chunk => data += chunk); process.stdin.on('end', () => { const files = JSON.parse(data)[0]?.files?.map(file => file.path) ?? []; for (const required of ['dist/moodle.js', 'dist/worker/worker.js', 'dist/worker/recovery.js', 'dist/core/core.js', 'dist/core/types/core.d.ts', 'README.md', 'skills/moodle-cli/SKILL.md', 'skills/moodle-cli/references/commands.md', 'skills/moodle-cli/references/usage.md', 'skills/moodle-cli/agents/openai.yaml']) if (!files.includes(required)) throw new Error('npm package is missing ' + required); });\"",
+    "pack:check": "npm pack --dry-run --json | node -e \"let data = ''; process.stdin.on('data', chunk => data += chunk); process.stdin.on('end', () => { const files = JSON.parse(data)[0]?.files?.map(file => file.path) ?? []; for (const required of ['dist/moodle.js', 'dist/worker/worker.js', 'dist/worker/recovery.js', 'dist/core/core.js', 'dist/core/types/core.d.ts', 'dist/sign-in/sign-in.js', 'dist/sign-in/types/sign-in.d.ts', 'README.md', 'skills/moodle-cli/SKILL.md', 'skills/moodle-cli/references/commands.md', 'skills/moodle-cli/references/usage.md', 'skills/moodle-cli/agents/openai.yaml']) if (!files.includes(required)) throw new Error('npm package is missing ' + required); });\"",
     "pack:smoke": "tmp=\"$(mktemp -d)\" && npm pack --pack-destination \"$tmp\" >/dev/null && npm install --prefix \"$tmp/install\" \"$tmp\"/moodle-cli-*.tgz >/dev/null && test \"$(\"$tmp/install/node_modules/.bin/moodle\" --version)\" = \"$(node -p \"JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version\")\" && \"$tmp/install/node_modules/.bin/moodle\" download --help >/dev/null && \"$tmp/install/node_modules/.bin/moodle\" mcp --help >/dev/null && node scripts/smoke-packed-output.mjs \"$tmp/install/node_modules/moodle-cli/dist/moodle.js\" && npm audit --prefix \"$tmp/install\" --omit=dev --audit-level=low",
     "test": "vitest run",
     "test:mcp": "vitest run tests/mcp-*.test.ts tests/deployment-*.test.ts tests/renewal-*.test.ts tests/connectors-*.test.ts",
@@ -36,10 +40,10 @@
     "test:worker:runtime": "node scripts/smoke-worker.mjs",
     "test:worker:browser": "node scripts/smoke-worker-browser.mjs",
     "measure:mcp": "node scripts/measure-mcp.mjs",
-    "build:core": "tsup --config tsup.core.config.ts && tsc -p tsconfig.core.json"
+    "build:core": "tsup --config tsup.core.config.ts && tsc -p tsconfig.core.json && tsc -p tsconfig.sign-in.json"
   },
   "dependencies": {
-    "@bunizao/cli-kit": "^0.7.1",
+    "@bunizao/cli-kit": "github:bunizao/cli-kit#ed5fc249b8e59a6d2631ade917d9ebbdb6a84f86",
     "@steipete/sweet-cookie": "^0.4.0",
     "commander": "^13.1.0",
     "node-html-parser": "^7.0.1",
