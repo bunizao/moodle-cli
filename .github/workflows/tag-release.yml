@@ -1,0 +1,44 @@
+name: Tag release
+
+# Creates the release tag from Actions, so a release never needs a tag pushed from a laptop.
+# A tag pushed with GITHUB_TOKEN starts no workflow, so this job then starts the release
+# workflow on the new tag itself; there github.ref_name is the tag, as on a tag push.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tag the commit that set this version
+        id: tag
+        run: |
+          file=package.json
+          version="$(node -p "require('./package.json').version")"
+          tag="v${version}"
+          pattern="\"version\": \"${version}\""
+          if git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null; then
+            echo "::error::${tag} already exists; re-run the release workflow on it instead."
+            exit 1
+          fi
+          # The commit that set this version, not whatever the branch has moved on to since.
+          commit="$(git log -1 --format=%H -G"${pattern}" -- "${file}")"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${tag}" -m "${tag}" "${commit:-$GITHUB_SHA}"
+          git push origin "${tag}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Tagged ${commit:-$GITHUB_SHA} as ${tag}."
+      - name: Start the release on the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh workflow run release.yml --ref "$TAG" -f tag="$TAG"
