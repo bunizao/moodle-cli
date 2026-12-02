@@ -43,7 +43,7 @@
     "build:core": "tsup --config tsup.core.config.ts && tsc -p tsconfig.core.json && tsc -p tsconfig.sign-in.json"
   },
   "dependencies": {
-    "@bunizao/cli-kit": "github:bunizao/cli-kit#ed5fc249b8e59a6d2631ade917d9ebbdb6a84f86",
+    "@bunizao/cli-kit": "^0.11.0",
     "@steipete/sweet-cookie": "^0.4.0",
     "commander": "^13.1.0",
     "node-html-parser": "^7.0.1",
