@@ -25,13 +25,631 @@ import { cleanText, htmlToStructuredContent, resolveUrl } from "./html-utils.js"
 import { parseGradeItem } from "./parsers.js";
 import { isSiteUrl } from "./site-root.js";
 
+export { parse as parseHtml } from "node-html-parser";
+
+// Advances past a tag's closing `>`, respecting quoted attribute values so
+// expressions like `title="a > b"` never terminate tag scanning early.
+function findTagCloseGt(html: string, fromIndex: number, maxEnd: number): number {
+  let quote = 0;
+  for (let i = fromIndex; i < maxEnd; i++) {
+    const c = html.charCodeAt(i);
+    if (quote !== 0) {
+      if (c === quote) quote = 0;
+    } else if (c === 34 /* " */ || c === 39 /* ' */) {
+      quote = c;
+    } else if (c === 62 /* > */) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function matchesTagAt(html: string, pos: number, tagLower: string): boolean {
+  const len = tagLower.length;
+  if (pos + len > html.length) return false;
+  for (let i = 0; i < len; i++) {
+    const c = html.charCodeAt(pos + i);
+    const t = tagLower.charCodeAt(i);
+    if (c !== t && !(t >= 97 && t <= 122 && c === t - 32)) return false;
+  }
+  return true;
+}
+
+function findClosingTagEnd(html: string, fromIndex: number, tagLower: string, maxEnd: number): number {
+  const tagLen = tagLower.length;
+  let pos = fromIndex;
+  while (pos < maxEnd) {
+    const closeStart = html.indexOf("</", pos);
+    if (closeStart < 0 || closeStart >= maxEnd) return -1;
+    if (matchesTagAt(html, closeStart + 2, tagLower)) {
+      const after = html.charCodeAt(closeStart + 2 + tagLen);
+      if (after <= 32 || after === 62) {
+        const gt = html.indexOf(">", closeStart + 2 + tagLen);
+        return gt < 0 || gt >= maxEnd ? maxEnd : gt + 1;
+      }
+    }
+    pos = closeStart + 2;
+  }
+  return -1;
+}
+
+// Extracts a balanced `<tagLower ...>...</tagLower>` block starting at `startIndex`
+// without allocating a lowercased copy of `html` or touching bytes outside the block.
+// Skips comments, quoted attribute values, and raw-text `<script>`/`<style>`/`<textarea>` bodies.
+function extractBalancedTag(
+  html: string,
+  startIndex: number,
+  tagLower: string,
+  maxEnd = html.length,
+): string | null {
+  const openEnd = findTagCloseGt(html, startIndex + 1, maxEnd);
+  if (openEnd < 0 || openEnd >= maxEnd) return null;
+  if (html.charCodeAt(openEnd - 1) === 47 /* / */) return html.slice(startIndex, openEnd + 1);
+  const tagLen = tagLower.length;
+  const firstLower = tagLower.charCodeAt(0);
+  const firstUpper = firstLower >= 97 && firstLower <= 122 ? firstLower - 32 : firstLower;
+  let depth = 1;
+  let pos = openEnd + 1;
+  while (pos < maxEnd) {
+    const lt = html.indexOf("<", pos);
+    if (lt < 0 || lt >= maxEnd) return null;
+    const next = html.charCodeAt(lt + 1);
+    if (next === 33 /* ! */ && html.charCodeAt(lt + 2) === 45 && html.charCodeAt(lt + 3) === 45) {
+      const endComment = html.indexOf("-->", lt + 4);
+      if (endComment < 0 || endComment >= maxEnd) return null;
+      pos = endComment + 3;
+      continue;
+    }
+    if (next === 115 /* s */ || next === 83 /* S */) {
+      if (matchesTagAt(html, lt + 1, "script")) {
+        const after = html.charCodeAt(lt + 7);
+        if (after <= 32 || after === 62 || after === 47) {
+          const openScriptEnd = findTagCloseGt(html, lt + 7, maxEnd);
+          if (openScriptEnd < 0) return null;
+          if (html.charCodeAt(openScriptEnd - 1) === 47) {
+            pos = openScriptEnd + 1;
+            continue;
+          }
+          const end = findClosingTagEnd(html, openScriptEnd + 1, "script", maxEnd);
+          if (end < 0) return null;
+          pos = end;
+          continue;
+        }
+      } else if (matchesTagAt(html, lt + 1, "style")) {
+        const after = html.charCodeAt(lt + 6);
+        if (after <= 32 || after === 62 || after === 47) {
+          const openStyleEnd = findTagCloseGt(html, lt + 6, maxEnd);
+          if (openStyleEnd < 0) return null;
+          if (html.charCodeAt(openStyleEnd - 1) === 47) {
+            pos = openStyleEnd + 1;
+            continue;
+          }
+          const end = findClosingTagEnd(html, openStyleEnd + 1, "style", maxEnd);
+          if (end < 0) return null;
+          pos = end;
+          continue;
+        }
+      }
+    } else if (next === 116 /* t */ || next === 84 /* T */) {
+      if (matchesTagAt(html, lt + 1, "textarea")) {
+        const after = html.charCodeAt(lt + 9);
+        if (after <= 32 || after === 62 || after === 47) {
+          const openTaEnd = findTagCloseGt(html, lt + 9, maxEnd);
+          if (openTaEnd < 0) return null;
+          if (html.charCodeAt(openTaEnd - 1) === 47) {
+            pos = openTaEnd + 1;
+            continue;
+          }
+          const end = findClosingTagEnd(html, openTaEnd + 1, "textarea", maxEnd);
+          if (end < 0) return null;
+          pos = end;
+          continue;
+        }
+      }
+    }
+    if (next === 47 /* / */) {
+      const ch = html.charCodeAt(lt + 2);
+      if ((ch === firstLower || ch === firstUpper) && matchesTagAt(html, lt + 2, tagLower)) {
+        const after = html.charCodeAt(lt + 2 + tagLen);
+        if (after <= 32 || after === 62) {
+          const gt = html.indexOf(">", lt + 2 + tagLen);
+          if (gt < 0 || gt >= maxEnd) return null;
+          depth -= 1;
+          if (depth === 0) return html.slice(startIndex, gt + 1);
+          pos = gt + 1;
+          continue;
+        }
+      }
+    } else if (isAsciiLetter(next)) {
+      // Always skip past any opening tag's quoted attributes (including prefix-matching custom
+      // elements like `<div-widget data-content="</div>">`), and only increment depth when the
+      // tag name matches `tagLower` at an exact tag-name boundary.
+      const isSameTag = (next === firstLower || next === firstUpper)
+        && matchesTagAt(html, lt + 1, tagLower)
+        && isTagNameEnd(html.charCodeAt(lt + 1 + tagLen));
+      const gt = findTagCloseGt(html, isSameTag ? lt + 1 + tagLen : lt + 1, maxEnd);
+      if (gt < 0 || gt >= maxEnd) return null;
+      if (isSameTag && html.charCodeAt(gt - 1) !== 47 /* / */) {
+        depth += 1;
+      }
+      pos = gt + 1;
+      continue;
+    }
+    pos = lt + 1;
+  }
+  return null;
+}
+
+function isTagNameEnd(code: number): boolean {
+  return Number.isNaN(code) || code <= 32 || code === 62 /* > */ || code === 47 /* / */;
+}
+
+function stripScriptAndStyleBlocks(html: string): string {
+  if (
+    html.indexOf("<script") < 0
+    && html.indexOf("<style") < 0
+    && html.indexOf("<SCRIPT") < 0
+    && html.indexOf("<STYLE") < 0
+  ) {
+    return html;
+  }
+  const len = html.length;
+  let out = "";
+  let copyFrom = 0;
+  let pos = 0;
+  while (pos < len) {
+    const lt = html.indexOf("<", pos);
+    if (lt < 0) break;
+    const next = html.charCodeAt(lt + 1);
+    if (next === 33 /* ! */ && html.charCodeAt(lt + 2) === 45 && html.charCodeAt(lt + 3) === 45) {
+      const endComment = html.indexOf("-->", lt + 4);
+      if (endComment < 0) break;
+      pos = endComment + 3;
+      continue;
+    }
+    if (next === 116 /* t */ || next === 84 /* T */) {
+      if (matchesTagAt(html, lt + 1, "textarea") && isTagNameEnd(html.charCodeAt(lt + 9))) {
+        const openTaEnd = findTagCloseGt(html, lt + 9, len);
+        if (openTaEnd < 0) break;
+        if (html.charCodeAt(openTaEnd - 1) === 47) {
+          pos = openTaEnd + 1;
+          continue;
+        }
+        const end = findClosingTagEnd(html, openTaEnd + 1, "textarea", len);
+        if (end < 0) break;
+        pos = end;
+        continue;
+      }
+    }
+    if (next === 115 /* s */ || next === 83 /* S */) {
+      let tag: "script" | "style" | null = null;
+      if (matchesTagAt(html, lt + 1, "script") && isTagNameEnd(html.charCodeAt(lt + 7))) {
+        tag = "script";
+      } else if (matchesTagAt(html, lt + 1, "style") && isTagNameEnd(html.charCodeAt(lt + 6))) {
+        tag = "style";
+      }
+      if (tag) {
+        const openEnd = findTagCloseGt(html, lt + 1 + tag.length, len);
+        if (openEnd >= 0) {
+          const end = html.charCodeAt(openEnd - 1) === 47
+            ? openEnd + 1
+            : findClosingTagEnd(html, openEnd + 1, tag, len);
+          if (end >= 0) {
+            out += html.slice(copyFrom, lt);
+            copyFrom = end;
+            pos = end;
+            continue;
+          }
+        }
+      }
+    }
+    if (isAsciiLetter(next)) {
+      // Skip past opening tags' quoted attributes so `<div data-x="<script>">` never triggers stripping.
+      const gt = findTagCloseGt(html, lt + 1, len);
+      if (gt < 0) break;
+      pos = gt + 1;
+      continue;
+    }
+    pos = lt + 1;
+  }
+  return copyFrom === 0 ? html : out + html.slice(copyFrom);
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 45 /* - */ || code === 58 /* : */;
+}
+
+// HTML5 attribute names span all non-whitespace characters except =, /, >, ", '.
+function isAttrNameChar(code: number): boolean {
+  return code > 32
+    && code !== 61 /* = */
+    && code !== 47 /* / */
+    && code !== 62 /* > */
+    && code !== 34 /* " */
+    && code !== 39 /* ' */;
+}
+
+const ATTR_NAMED_ENTITIES = new Map<string, string>([
+  ["amp", "&"],
+  ["lt", "<"],
+  ["gt", ">"],
+  ["quot", '"'],
+  ["apos", "'"],
+  ["nbsp", " "],
+  ["sect", "§"],
+]);
+
+function decodeAttrEntities(value: string): string {
+  if (!value.includes("&")) return value;
+  return value.replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/giu, (match, dec?: string, hex?: string, named?: string) => {
+    if (dec !== undefined || hex !== undefined) {
+      const cp = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex!, 16);
+      return Number.isSafeInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    const mapped = ATTR_NAMED_ENTITIES.get(named!.toLowerCase());
+    return mapped !== undefined ? mapped : match;
+  });
+}
+
+// Parses a real HTML attribute value from `[fromIndex, tagGt)` respecting quoted values
+// so `data-id="region-main"` or `data-tmpl='id="region-main"'` never spoof `id="region-main"`.
+function getTagAttribute(html: string, fromIndex: number, tagGt: number, attrNameLower: string): string | null {
+  const targetLen = attrNameLower.length;
+  let i = fromIndex;
+  while (i < tagGt) {
+    while (i < tagGt && (html.charCodeAt(i) <= 32 || html.charCodeAt(i) === 47 /* / */)) i += 1;
+    if (i >= tagGt) break;
+    const nameStart = i;
+    while (i < tagGt && isAttrNameChar(html.charCodeAt(i))) i += 1;
+    const nameLen = i - nameStart;
+    if (nameLen === 0) {
+      i += 1;
+      continue;
+    }
+    const nameMatches = nameLen === targetLen && matchesTagAt(html, nameStart, attrNameLower);
+    while (i < tagGt && html.charCodeAt(i) <= 32) i += 1;
+    let valStart = i;
+    let valEnd = i;
+    if (i < tagGt && html.charCodeAt(i) === 61 /* = */) {
+      i += 1;
+      while (i < tagGt && html.charCodeAt(i) <= 32) i += 1;
+      if (i < tagGt) {
+        const quote = html.charCodeAt(i);
+        if (quote === 34 /* " */ || quote === 39 /* ' */) {
+          i += 1;
+          valStart = i;
+          const closeQuote = html.indexOf(quote === 34 ? '"' : "'", i);
+          if (closeQuote < 0 || closeQuote >= tagGt) return null;
+          valEnd = closeQuote;
+          i = closeQuote + 1;
+        } else {
+          valStart = i;
+          while (i < tagGt && html.charCodeAt(i) > 32) i += 1;
+          valEnd = i;
+        }
+      }
+    }
+    if (nameMatches) {
+      return decodeAttrEntities(html.slice(valStart, valEnd));
+    }
+  }
+  return null;
+}
+
+// Walks real HTML opening tags in `[0, limit)`, skipping comments (`<!--...-->`),
+// declarations, `<script>`/`<style>`/`<textarea>` raw-text bodies, and quoted attributes.
+// Returns `false` if malformed/unclosed markup makes scanning ambiguous.
+function scanOpeningTags(
+  html: string,
+  limit: number,
+  onTag: (tagLower: string, tagStart: number, nameEnd: number, tagGt: number) => boolean | void,
+): boolean {
+  let pos = 0;
+  while (pos < limit) {
+    const lt = html.indexOf("<", pos);
+    if (lt < 0 || lt >= limit) return true;
+    const next = html.charCodeAt(lt + 1);
+    if (next === 33 /* ! */) {
+      if (html.charCodeAt(lt + 2) === 45 && html.charCodeAt(lt + 3) === 45) {
+        const endComment = html.indexOf("-->", lt + 4);
+        if (endComment < 0 || endComment >= limit) return false;
+        pos = endComment + 3;
+        continue;
+      }
+      const gt = html.indexOf(">", lt + 2);
+      if (gt < 0 || gt >= limit) return false;
+      pos = gt + 1;
+      continue;
+    }
+    if (next === 63 /* ? */ || next === 47 /* / */) {
+      const gt = html.indexOf(">", lt + 2);
+      if (gt < 0 || gt >= limit) return false;
+      pos = gt + 1;
+      continue;
+    }
+    if (!isAsciiLetter(next)) {
+      pos = lt + 1;
+      continue;
+    }
+    let nameEnd = lt + 2;
+    while (nameEnd < limit && isTagNameChar(html.charCodeAt(nameEnd))) nameEnd += 1;
+    const gt = findTagCloseGt(html, nameEnd, limit);
+    if (gt < 0 || gt >= limit) return false;
+    const tagLower = html.slice(lt + 1, nameEnd).toLowerCase();
+    const selfClosing = html.charCodeAt(gt - 1) === 47 /* / */;
+    if (tagLower === "script" || tagLower === "style" || tagLower === "textarea") {
+      if (selfClosing) {
+        pos = gt + 1;
+        continue;
+      }
+      const closeEnd = findClosingTagEnd(html, gt + 1, tagLower, limit);
+      if (closeEnd < 0 || closeEnd > limit) return false;
+      pos = closeEnd;
+      continue;
+    }
+    if (onTag(tagLower, lt, nameEnd, gt) === false) return true;
+    pos = gt + 1;
+  }
+  return true;
+}
+
+function extractCourseIdFromMetadata(html: string, bodyClass?: string | null): number | null {
+  let cls = bodyClass;
+  if (cls === undefined) {
+    const bodyState: { cls: string | null } = { cls: null };
+    scanOpeningTags(html, html.length, (tagLower, _start, nameEnd, tagGt) => {
+      if (tagLower === "body") {
+        bodyState.cls = getTagAttribute(html, nameEnd, tagGt, "class") ?? "";
+        return false;
+      }
+    });
+    cls = bodyState.cls;
+  }
+  if (cls) {
+    const courseMatch = /\bcourse-(\d+)\b/u.exec(cls);
+    if (courseMatch) {
+      const id = Number(courseMatch[1]);
+      if (Number.isSafeInteger(id) && id > 0) return id;
+    }
+  }
+  const cfgIdx = html.indexOf("M.cfg");
+  if (cfgIdx >= 0) {
+    const cfgSlice = html.slice(cfgIdx, Math.min(html.length, cfgIdx + 8192));
+    const idMatch = /"courseId"\s*:\s*(\d+)/u.exec(cfgSlice);
+    if (idMatch) {
+      const id = Number(idMatch[1]);
+      if (Number.isSafeInteger(id) && id > 0) return id;
+    }
+  }
+  return null;
+}
+
+const MAIN_CONTAINER_TAGS = new Set(["div", "section", "main"]);
+const HEADER_TAGS = new Set(["header", "div"]);
+const SECONDARY_NAV_TAGS = new Set(["div", "nav"]);
+
+/**
+ * Slices a full Moodle Boost/Classic HTML page down to its `<title>`, `#page-header`
+ * (breadcrumbs + `<h1>`), `.secondary-navigation`, course ID metadata, and
+ * `#region-main` / `role="main"` content BEFORE running `node-html-parser`, discarding
+ * 75–85% of chrome (navbar, course index drawer, blocks drawer, footer, and trailing
+ * AMD script bundles). Walks real opening tags (skipping comments, `<script>`, `<style>`,
+ * `<textarea>`, and quoted attributes) and falls back cleanly to full HTML whenever
+ * standard Moodle markers are absent, ambiguous, or unbalanced.
+ */
+export function sliceMainRegion(html: string): string {
+  if (html.length < 4096) return html;
+
+  const mainState: {
+    regionMain: { index: number; tag: string } | null;
+    roleMain: { index: number; tag: string } | null;
+  } = { regionMain: null, roleMain: null };
+  const mainScanOk = scanOpeningTags(html, html.length, (tagLower, tagStart, nameEnd, tagGt) => {
+    if (!MAIN_CONTAINER_TAGS.has(tagLower)) return;
+    if (!mainState.regionMain && getTagAttribute(html, nameEnd, tagGt, "id") === "region-main") {
+      mainState.regionMain = { index: tagStart, tag: tagLower };
+      return false;
+    }
+    if (!mainState.roleMain && getTagAttribute(html, nameEnd, tagGt, "role") === "main") {
+      mainState.roleMain = { index: tagStart, tag: tagLower };
+    }
+  });
+  if (!mainScanOk) return html;
+  const mainHit = mainState.regionMain ?? mainState.roleMain;
+  if (!mainHit) return html;
+
+  const mainStart = mainHit.index;
+  const mainSlice = extractBalancedTag(html, mainStart, mainHit.tag);
+  if (!mainSlice) return html;
+  const openTagEnd = findTagCloseGt(mainSlice, 1, mainSlice.length);
+  if (openTagEnd < 0 || mainSlice.charCodeAt(openTagEnd - 1) === 47 /* / */) return html;
+
+  const headState: {
+    title: { start: number; gt: number } | null;
+    bodyClass: string | null;
+    pageHeader: { index: number; tag: string } | null;
+    navBreadcrumb: number | null;
+    pageNavbar: number | null;
+    h1: { start: number; gt: number } | null;
+    secondaryNav: { index: number; tag: string } | null;
+    courseLink: { start: number; gt: number } | null;
+  } = {
+    title: null,
+    bodyClass: null,
+    pageHeader: null,
+    navBreadcrumb: null,
+    pageNavbar: null,
+    h1: null,
+    secondaryNav: null,
+    courseLink: null,
+  };
+
+  const headScanOk = scanOpeningTags(html, mainStart, (tagLower, tagStart, nameEnd, tagGt) => {
+    if (tagLower === "title" && !headState.title) {
+      headState.title = { start: tagStart, gt: tagGt };
+    } else if (tagLower === "body" && headState.bodyClass === null) {
+      headState.bodyClass = getTagAttribute(html, nameEnd, tagGt, "class") ?? "";
+    } else if (tagLower === "h1" && !headState.h1) {
+      headState.h1 = { start: tagStart, gt: tagGt };
+    } else if (tagLower === "a" && !headState.courseLink) {
+      const href = getTagAttribute(html, nameEnd, tagGt, "href");
+      if (href && href.includes("/course/view.php?")) {
+        headState.courseLink = { start: tagStart, gt: tagGt };
+      }
+    }
+    if (!headState.pageHeader && HEADER_TAGS.has(tagLower) && getTagAttribute(html, nameEnd, tagGt, "id") === "page-header") {
+      headState.pageHeader = { index: tagStart, tag: tagLower };
+    }
+    if (headState.navBreadcrumb === null && tagLower === "nav" && getTagAttribute(html, nameEnd, tagGt, "aria-label") === "Breadcrumb") {
+      headState.navBreadcrumb = tagStart;
+    }
+    if (headState.pageNavbar === null && tagLower === "div" && getTagAttribute(html, nameEnd, tagGt, "id") === "page-navbar") {
+      headState.pageNavbar = tagStart;
+    }
+    if (!headState.secondaryNav && SECONDARY_NAV_TAGS.has(tagLower)) {
+      const cls = getTagAttribute(html, nameEnd, tagGt, "class");
+      if (cls && hasClassToken(cls, "secondary-navigation")) {
+        headState.secondaryNav = { index: tagStart, tag: tagLower };
+      }
+    }
+  });
+  if (!headScanOk) return html;
+
+  let titleSlice = "";
+  if (headState.title) {
+    const end = findClosingTagEnd(html, headState.title.gt + 1, "title", mainStart);
+    if (end >= 0) titleSlice = html.slice(headState.title.start, end);
+  }
+
+  let headerSlice = "";
+  if (headState.pageHeader) {
+    headerSlice = extractBalancedTag(html, headState.pageHeader.index, headState.pageHeader.tag, mainStart) ?? "";
+  }
+  if (!headerSlice) {
+    let crumbPart = headState.navBreadcrumb !== null ? (extractBalancedTag(html, headState.navBreadcrumb, "nav", mainStart) ?? "") : "";
+    if (!crumbPart && headState.pageNavbar !== null) {
+      crumbPart = extractBalancedTag(html, headState.pageNavbar, "div", mainStart) ?? "";
+    }
+    let h1Part = "";
+    if (headState.h1) {
+      const end = findClosingTagEnd(html, headState.h1.gt + 1, "h1", mainStart);
+      if (end >= 0) h1Part = html.slice(headState.h1.start, end);
+    }
+    headerSlice = crumbPart + h1Part;
+  }
+
+  let secondaryNavSlice = "";
+  if (headState.secondaryNav && !headerSlice.includes("secondary-navigation") && !mainSlice.includes("secondary-navigation")) {
+    secondaryNavSlice = extractBalancedTag(html, headState.secondaryNav.index, headState.secondaryNav.tag, mainStart) ?? "";
+  }
+
+  let courseLinkFallback = "";
+  if (
+    headState.courseLink
+    && !headerSlice.includes("/course/view.php?")
+    && !secondaryNavSlice.includes("/course/view.php?")
+    && !mainSlice.includes("/course/view.php?")
+  ) {
+    const end = findClosingTagEnd(html, headState.courseLink.gt + 1, "a", mainStart);
+    if (end >= 0) courseLinkFallback = html.slice(headState.courseLink.start, end);
+  }
+
+  let courseIdMeta = "";
+  if (!courseLinkFallback && !headerSlice.includes("/course/view.php?") && !mainSlice.includes("/course/view.php?")) {
+    const courseId = extractCourseIdFromMetadata(html, headState.bodyClass);
+    if (courseId !== null) {
+      courseIdMeta = `<meta name="moodle-course-id" content="${courseId}">`;
+    }
+  }
+
+  return `${titleSlice}${courseIdMeta}${headerSlice}${secondaryNavSlice}${courseLinkFallback}${stripScriptAndStyleBlocks(mainSlice)}`;
+}
+
+export function parseMainHtml(html: string): HTMLElement {
+  return parse(sliceMainRegion(html));
+}
+
 export interface MoodlePageError {
   message: string;
   code?: string;
 }
 
-export function parseMoodleErrorHtml(html: string): MoodlePageError | null {
-  const root = parse(html);
+const UNWANTED_CELL_TAGS = new Set(["SCRIPT", "STYLE"]);
+const UNWANTED_CELL_CLASSES = new Set(["action-menu", "dropdown", "hidden", "accesshide", "userinitials"]);
+const BLOCK_BREAK_TAGS = new Set(["BR", "P", "DIV", "LI", "TR", "H1", "H2", "H3", "H4", "H5", "H6"]);
+const UNWANTED_ERROR_CLASSES = new Set(["close", "errorcode", "stacktrace", "debuginfo", "backtrace"]);
+
+function asRoot(input: string | HTMLElement): HTMLElement {
+  return typeof input === "string" ? parse(input) : input;
+}
+
+function asMainRoot(input: string | HTMLElement): HTMLElement {
+  return typeof input === "string" ? parseMainHtml(input) : input;
+}
+
+function hasAnyClass(el: HTMLElement, set: ReadonlySet<string>): boolean {
+  const cls = el.rawAttrs ? el.getAttribute("class") : undefined;
+  if (!cls) return false;
+  let start = 0;
+  for (let i = 0; i <= cls.length; i++) {
+    const ch = i < cls.length ? cls.charCodeAt(i) : 32;
+    if (ch <= 32) {
+      if (i > start && set.has(cls.slice(start, i))) return true;
+      start = i + 1;
+    }
+  }
+  return false;
+}
+
+function isUnwantedCellElement(el: HTMLElement): boolean {
+  return UNWANTED_CELL_TAGS.has(el.tagName) || hasAnyClass(el, UNWANTED_CELL_CLASSES);
+}
+
+function isUnwantedErrorElement(el: HTMLElement): boolean {
+  const tag = el.tagName;
+  if (tag === "BUTTON") return true;
+  if (hasAnyClass(el, UNWANTED_ERROR_CLASSES)) return true;
+  if (tag === "A") {
+    if (hasAnyClass(el, ALERT_LINK_CLASSES)) return true;
+    const href = el.getAttribute("href");
+    if (href && href.includes("/error/")) return true;
+  }
+  return false;
+}
+
+const ALERT_LINK_CLASSES = new Set(["alert-link"]);
+
+function collectFilteredText(
+  node: HTMLElement,
+  skip: (el: HTMLElement) => boolean,
+  addBlockSpaces: boolean,
+  parts: string[],
+): void {
+  for (const child of node.childNodes) {
+    if (child.nodeType === 3) {
+      parts.push(child.text);
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    const el = child as HTMLElement;
+    if (skip(el)) continue;
+    if (el.tagName === "BR") {
+      parts.push(" ");
+      continue;
+    }
+    collectFilteredText(el, skip, addBlockSpaces, parts);
+    if (addBlockSpaces && BLOCK_BREAK_TAGS.has(el.tagName)) {
+      parts.push(" ");
+    }
+  }
+}
+
+export function parseMoodleErrorHtml(html: string | HTMLElement): MoodlePageError | null {
+  const root = asRoot(html);
   const messageNode = first(root, [
     ".errormessage",
     ".alert-danger .alert-message",
@@ -43,13 +661,9 @@ export function parseMoodleErrorHtml(html: string): MoodlePageError | null {
     return null;
   }
 
-  const messageRoot = parse(messageNode.toString());
-  for (const unwanted of messageRoot.querySelectorAll(
-    "button, .close, .errorcode, .stacktrace, .debuginfo, .backtrace, a.alert-link, a[href*='/error/']",
-  )) {
-    unwanted.remove();
-  }
-  const message = cleanText(messageRoot.textContent);
+  const parts: string[] = [];
+  collectFilteredText(messageNode, isUnwantedErrorElement, false, parts);
+  const message = cleanText(parts.join(""));
   if (!message) {
     return null;
   }
@@ -70,14 +684,16 @@ export function isOtherMoodlePage(html: string, type: string, cmid: number): boo
   const instance = numberValue(parseMoodleConfig(html).contextInstanceId);
   if (instance && instance !== cmid) return true;
   // A course id can equal the cmid, so the body id still gets a say.
-  const pageId = parse(html).querySelector("body")?.getAttribute("id") ?? "";
+  const bodyMatch = /<body\b[^>]*\bid\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/iu.exec(html);
+  const pageId = bodyMatch ? (bodyMatch[1] ?? bodyMatch[2] ?? bodyMatch[3] ?? "") : "";
   return pageId.startsWith("page-") && pageId !== `page-mod-${type}-view`;
 }
 
 /** Why Moodle refused the activity: its availability conditions, or the hidden notice. */
-export function parseUnavailableNotice(html: string): string {
-  const conditions = parse(html).querySelector(".availabilityinfo-error");
-  return conditions ? blockText(conditions) : parseMoodleErrorHtml(html)?.message ?? "";
+export function parseUnavailableNotice(html: string | HTMLElement): string {
+  const root = asRoot(html);
+  const conditions = root.querySelector(".availabilityinfo-error");
+  return conditions ? blockText(conditions) : parseMoodleErrorHtml(root)?.message ?? "";
 }
 
 export function parsePageContext(html: string, baseUrl: string): PageContext {
@@ -120,19 +736,15 @@ function moodleTimezone(value: unknown): string | undefined {
   }
 }
 
-export function parseCourseContentsHtml(html: string, baseUrl: string): Section[] {
-  const root = parse(html);
+export function parseCourseContentsHtml(html: string | HTMLElement, baseUrl: string): Section[] {
+  const root = asMainRoot(html);
   const sections: Section[] = [];
   for (const sectionElement of root.querySelectorAll('li[data-for="section"]')) {
     const sectionId = safeInt(sectionElement.getAttribute("data-id"));
     const sectionNumber = safeInt(sectionElement.getAttribute("data-number") ?? sectionElement.getAttribute("data-sectionnum"));
     const positionName = cleanNodeText(sectionElement.querySelector(".course-section-position-name"));
     const mainName = cleanNodeText(
-      firstDefined([
-        first(sectionElement, ["h1.sectionname", "h2.sectionname", "h3.sectionname"]),
-        sectionElement.querySelector('[data-for="section_title"] a'),
-        sectionElement.querySelector('[data-for="section_title"]'),
-      ]),
+      first(sectionElement, ["h1.sectionname", "h2.sectionname", "h3.sectionname", '[data-for="section_title"] a', '[data-for="section_title"]']),
     );
     const name =
       positionName && mainName && positionName !== mainName
@@ -151,11 +763,7 @@ export function parseCourseContentsHtml(html: string, baseUrl: string): Section[
       }
       const classes = (activityElement.getAttribute("class") ?? "").split(/\s+/).filter(Boolean);
       const modname = classes.find((item) => item.startsWith("modtype_"))?.slice("modtype_".length) ?? "";
-      const nameNode = firstDefined([
-        activityElement.querySelector(".activityname .instancename"),
-        activityElement.querySelector(".activityname"),
-        activityElement.querySelector("a.aalink"),
-      ]);
+      const nameNode = first(activityElement, [".activityname .instancename", ".activityname", "a.aalink"]);
       // Screen-reader text ("File", "Folder") sits inside the name on the page.
       for (const hidden of nameNode?.querySelectorAll(".accesshide") ?? []) hidden.remove();
       const name = cleanNodeText(nameNode);
@@ -163,6 +771,8 @@ export function parseCourseContentsHtml(html: string, baseUrl: string): Section[
         continue;
       }
       const href = activityElement.querySelector(".activityname a, a.aalink, a[href]")?.getAttribute("href") ?? "";
+      const availNode = activityElement.querySelector(".availabilityinfo");
+      const completionNode = activityElement.querySelector('[data-action="toggle-manual-completion"]');
       activities.push({
         id,
         name,
@@ -171,10 +781,10 @@ export function parseCourseContentsHtml(html: string, baseUrl: string): Section[
         // An activity the account cannot open yet is listed without a link and with the
         // restriction beside it. Labels and subsections have no link either but can be read.
         // The contents service calls this uservisible.
-        visible: !classes.some((item) => ["hidden", "stealth", "dimmed"].includes(item))
-          && (Boolean(href) || !activityElement.querySelector(".availabilityinfo")),
-        ...(activityElement.querySelector(".availabilityinfo") && !href ? { available: false, availability_reason: blockText(activityElement.querySelector(".availabilityinfo")) } : {}),
-        ...(activityElement.querySelector('[data-action="toggle-manual-completion"]') ? { completion: activityElement.querySelector('[data-action="toggle-manual-completion"]')?.getAttribute("data-toggletype") === "manual:mark-done" ? 0 : 1 } : {}),
+        visible: !classes.some((item) => item === "hidden" || item === "stealth" || item === "dimmed")
+          && (Boolean(href) || !availNode),
+        ...(availNode && !href ? { available: false, availability_reason: blockText(availNode) } : {}),
+        ...(completionNode ? { completion: completionNode.getAttribute("data-toggletype") === "manual:mark-done" ? 0 : 1 } : {}),
         description: cleanNodeText(first(activityElement, ["[data-region='activity-description']", ".contentafterlink", ".description"])),
       });
     }
@@ -190,63 +800,121 @@ export function parseCourseContentsHtml(html: string, baseUrl: string): Section[
   return sections;
 }
 
-export function parseCourseSectionNumbers(html: string, courseId: number): number[] {
+export function parseCourseSectionNumbers(html: string | HTMLElement, courseId: number): number[] {
   const sections: number[] = [];
-  const root = parse(html.replace(/&section=/gu, "&amp;section="));
-  const hrefs = root.querySelectorAll('a[href*="/course/view.php"]')
-    .map((link) => link.getAttribute("href") ?? "");
-  for (const href of hrefs) {
-    const url = parseMaybeUrl(href.replace(/&amp;/gu, "&"), "https://moodle.invalid");
+  const seen = new Set<number>();
+  const courseIdStr = String(courseId);
+  const addFromHref = (rawHref: string) => {
+    const href = rawHref.replace(/&amp;/gu, "&").replace(/§ion=/gu, "&section=");
+    const url = parseMaybeUrl(href, "https://moodle.invalid");
     const id = url?.searchParams.get("id");
     const sectionValue = url?.searchParams.get("section");
-    if (id === String(courseId) && sectionValue && /^\d+$/.test(sectionValue)) {
+    if (id === courseIdStr && sectionValue && /^\d+$/.test(sectionValue)) {
       const section = Number(sectionValue);
-      if (!sections.includes(section)) {
+      if (!seen.has(section)) {
+        seen.add(section);
         sections.push(section);
       }
     }
+  };
+  if (typeof html === "string") {
+    const ok = scanOpeningTags(html, html.length, (tagLower, _tagStart, nameEnd, tagGt) => {
+      if (tagLower !== "a") return;
+      const href = getTagAttribute(html, nameEnd, tagGt, "href");
+      if (href && href.includes("/course/view.php")) {
+        addFromHref(href);
+      }
+    });
+    if (!ok) {
+      return parseCourseSectionNumbers(parse(html), courseId);
+    }
+    return sections;
+  }
+  for (const link of html.querySelectorAll('a[href*="/course/view.php"]')) {
+    addFromHref(link.getAttribute("href") ?? "");
   }
   return sections;
 }
 
-export function parseCourseGradesUrl(html: string, baseUrl: string): string {
-  const root = parse(html);
-  const link =
-    root.querySelector('li[data-key="grades"] a[href]') ??
-    root.querySelector('.secondary-navigation a[href*="mode=grade"]') ??
-    root.querySelector('.secondary-navigation a[href*="/grade/report/"]') ??
-    root.querySelector('a[href*="mode=grade"], a[href*="/grade/report/"]');
+export function parseCourseGradesUrl(html: string | HTMLElement, baseUrl: string): string {
+  const root = asRoot(html);
+  const link = first(root, [
+    'li[data-key="grades"] a[href]',
+    '.secondary-navigation a[href*="mode=grade"]',
+    '.secondary-navigation a[href*="/grade/report/"]',
+    'a[href*="mode=grade"], a[href*="/grade/report/"]',
+  ]);
   const href = link?.getAttribute("href") ?? "";
   return href ? resolveUrl(baseUrl, href) : "";
 }
 
-export function parseCourseIdFromPageHtml(html: string): number | null {
-  const root = parse(html);
-  for (const link of root.querySelectorAll('a[href*="/course/view.php?id="]')) {
+export function parseCourseIdFromPageHtml(html: string | HTMLElement): number | null {
+  if (typeof html === "string") {
+    const state: { courseId: number | null; metaId: number | null; bodyClass: string | null } = {
+      courseId: null,
+      metaId: null,
+      bodyClass: null,
+    };
+    const ok = scanOpeningTags(html, html.length, (tagLower, _tagStart, nameEnd, tagGt) => {
+      if (tagLower === "a") {
+        const href = getTagAttribute(html, nameEnd, tagGt, "href");
+        if (href && href.includes("/course/view.php?")) {
+          const courseId = numberQueryValue(href, "id");
+          if (courseId !== null) {
+            state.courseId = courseId;
+            return false;
+          }
+        }
+      } else if (tagLower === "meta" && state.metaId === null) {
+        if (getTagAttribute(html, nameEnd, tagGt, "name") === "moodle-course-id") {
+          const id = safeInt(getTagAttribute(html, nameEnd, tagGt, "content"));
+          if (id > 0) state.metaId = id;
+        }
+      } else if (tagLower === "body" && state.bodyClass === null) {
+        state.bodyClass = getTagAttribute(html, nameEnd, tagGt, "class");
+      }
+    });
+    if (state.courseId !== null) return state.courseId;
+    if (!ok) {
+      return parseCourseIdFromPageHtml(parse(html));
+    }
+    if (state.metaId !== null) return state.metaId;
+    return extractCourseIdFromMetadata(html, state.bodyClass);
+  }
+  for (const link of html.querySelectorAll('a[href*="/course/view.php?id="]')) {
     const courseId = numberQueryValue(link.getAttribute("href") ?? "", "id");
     if (courseId !== null) {
       return courseId;
     }
   }
+  const metaId = safeInt(html.querySelector('meta[name="moodle-course-id"]')?.getAttribute("content"));
+  if (metaId > 0) return metaId;
+  const bodyClass = html.querySelector("body")?.getAttribute("class") ?? "";
+  const bodyMatch = /\bcourse-(\d+)\b/u.exec(bodyClass);
+  if (bodyMatch) {
+    const id = Number(bodyMatch[1]);
+    if (Number.isSafeInteger(id) && id > 0) return id;
+  }
   return null;
 }
 
-export function hasCourseGradesHtml(html: string): boolean {
-  return parse(html).querySelector("table.user-grade") !== null;
+export function hasCourseGradesHtml(html: string | HTMLElement): boolean {
+  if (typeof html === "string" && !html.includes("user-grade")) return false;
+  return asMainRoot(html).querySelector("table.user-grade") !== null;
 }
 
-export function parseCourseGradesHtml(html: string, courseId: number, baseUrl: string): CourseGrades {
-  const root = parse(html);
+export function parseCourseGradesHtml(html: string | HTMLElement, courseId: number, baseUrl: string): CourseGrades {
+  const root = asMainRoot(html);
   const report: CourseGrades = {
     course_id: courseId,
     course_name: cleanNodeText(root.querySelector("h1")),
     learner_name: cleanNodeText(
-      firstDefined([
-        root.querySelector(".grade-report-user .page-header-headings h2"),
-        root.querySelector(".page-header-headings h2"),
-        root.querySelector(".grade-report-user h2 a"),
-        root.querySelector("h2 a"),
-        root.querySelector("h2"),
+      first(root, [
+        ".grade-report-user .page-header-headings h2",
+        ".page-header-headings h2",
+        ".grade-report-user h2 a",
+        "h2 a",
+        "h2",
       ]),
     ),
     total_grade: "",
@@ -259,28 +927,60 @@ export function parseCourseGradesHtml(html: string, courseId: number, baseUrl: s
     return report;
   }
   for (const row of table.querySelectorAll("tr")) {
-    const title = cleanNodeText(row.querySelector(".rowtitle"));
-    if (!title || row.querySelector(".toggle-category")) {
+    let itemCell: HTMLElement | null = null;
+    let gradeCell: HTMLElement | null = null;
+    let rangeCell: HTMLElement | null = null;
+    let percentageCell: HTMLElement | null = null;
+    let weightCell: HTMLElement | null = null;
+    let contributionCell: HTMLElement | null = null;
+    let feedbackCell: HTMLElement | null = null;
+    for (const child of row.childNodes) {
+      if (child.nodeType !== 1) continue;
+      const cell = child as HTMLElement;
+      const cls = cell.rawAttrs ? cell.getAttribute("class") : undefined;
+      if (!cls) continue;
+      if (cls.includes("column-itemname")) itemCell = cell;
+      if (cell.tagName === "TD") {
+        if (cls.includes("column-grade")) gradeCell = cell;
+        else if (cls.includes("column-range")) rangeCell = cell;
+        else if (cls.includes("column-percentage")) percentageCell = cell;
+        else if (cls.includes("column-weight")) weightCell = cell;
+        else if (cls.includes("column-contributiontocoursetotal")) contributionCell = cell;
+        else if (cls.includes("column-feedback")) feedbackCell = cell;
+      }
+    }
+    const titleScope = itemCell ?? row;
+    const rowTitleNode = titleScope.querySelector(".rowtitle");
+    const title = cleanNodeText(rowTitleNode);
+    if (!title || titleScope.classList.contains("toggle-category") || titleScope.querySelector(".toggle-category")) {
       continue;
     }
-    if (row.querySelector(".column-itemname .courseitem, .courseitem")) {
-      report.total_grade = cleanTableCell(row.querySelector("td.column-grade"));
-      report.total_range = cleanTableCell(row.querySelector("td.column-range"));
-      report.total_percentage = cleanTableCell(row.querySelector("td.column-percentage"));
+    if (
+      titleScope.classList.contains("courseitem")
+      || rowTitleNode?.classList.contains("courseitem")
+      || titleScope.querySelector(".courseitem")
+    ) {
+      report.total_grade = cleanTableCell(gradeCell);
+      report.total_range = cleanTableCell(rangeCell);
+      report.total_percentage = cleanTableCell(percentageCell);
       continue;
     }
-    const link = row.querySelector(".rowtitle a.gradeitemheader, .rowtitle a");
-    const category = Boolean(row.querySelector(".column-itemname .categoryitem, .categoryitem"));
-    const statusIcon = row.querySelector("td.column-grade i[aria-label], td.column-grade i[title]");
+    const link = rowTitleNode?.querySelector("a.gradeitemheader, a") ?? null;
+    const category = Boolean(
+      titleScope.classList.contains("categoryitem")
+      || rowTitleNode?.classList.contains("categoryitem")
+      || titleScope.querySelector(".categoryitem"),
+    );
+    const statusIcon = gradeCell?.querySelector("i[aria-label], i[title]") ?? null;
     const item: GradeItem = parseGradeItem({
       name: title,
-      item_type: category ? "category" : cleanText(row.querySelector("img.itemicon")?.getAttribute("alt") ?? "") || (link ? "" : "manual"),
-      grade: cleanTableCell(row.querySelector("td.column-grade")),
-      range: cleanTableCell(row.querySelector("td.column-range")),
-      percentage: cleanTableCell(row.querySelector("td.column-percentage")),
-      weight: cleanTableCell(row.querySelector("td.column-weight")),
-      contribution: cleanTableCell(row.querySelector("td.column-contributiontocoursetotal")),
-      feedback: cleanTableCell(row.querySelector("td.column-feedback")),
+      item_type: category ? "category" : cleanText(titleScope.querySelector("img.itemicon")?.getAttribute("alt") ?? "") || (link ? "" : "manual"),
+      grade: cleanTableCell(gradeCell),
+      range: cleanTableCell(rangeCell),
+      percentage: cleanTableCell(percentageCell),
+      weight: cleanTableCell(weightCell),
+      contribution: cleanTableCell(contributionCell),
+      feedback: cleanTableCell(feedbackCell),
       url: link ? resolveUrl(baseUrl, link.getAttribute("href") ?? "") : "",
       status: statusIcon?.getAttribute("aria-label") ?? statusIcon?.getAttribute("title") ?? "",
     });
@@ -289,9 +989,10 @@ export function parseCourseGradesHtml(html: string, courseId: number, baseUrl: s
   return report;
 }
 
-export function parseGradeOverviewRows(html: string, baseUrl: string): Record<number, { course_name: string; grade: string; url: string }> {
+export function parseGradeOverviewRows(html: string | HTMLElement, baseUrl: string): Record<number, { course_name: string; grade: string; url: string }> {
   const rows: Record<number, { course_name: string; grade: string; url: string }> = {};
-  const table = parse(html).querySelector("table#overview-grade");
+  if (typeof html === "string" && !html.includes("overview-grade")) return rows;
+  const table = asMainRoot(html).querySelector("table#overview-grade");
   if (!table) {
     return rows;
   }
@@ -315,15 +1016,20 @@ export function parseGradeOverviewRows(html: string, baseUrl: string): Record<nu
   return rows;
 }
 
-export function parseAssignmentHtml(html: string, assignmentId: number, baseUrl: string, labels?: SiteLabels): Assignment {
-  const root = parse(html);
+export function parseAssignmentHtml(html: string | HTMLElement, assignmentId: number, baseUrl: string, labels?: SiteLabels): Assignment {
+  const root = asMainRoot(html);
   const feedback = root.querySelector(".feedback");
   const submissionRoot = root.querySelector(".submissionstatustable") ?? root;
-  const textNode = submissionRoot.querySelector("[class*=full_assignsubmission_onlinetext_] .no-overflow") ?? submissionRoot.querySelector(".onlinetextsubmission, [class*=summary_assignsubmission_onlinetext_] .no-overflow, .assignsubmission_onlinetext .no-overflow");
+  const textNode = submissionRoot.querySelector("[class*=full_assignsubmission_onlinetext_] .no-overflow")
+    ?? submissionRoot.querySelector(".onlinetextsubmission, [class*=summary_assignsubmission_onlinetext_] .no-overflow, .assignsubmission_onlinetext .no-overflow");
   const submissionFiles: FileEntry[] = [];
+  const seenSubmissionUrls = new Set<string>();
   for (const link of submissionRoot.querySelectorAll('.fileuploadsubmission a[href], a[href*="/assignsubmission_file/submission_files/"]')) {
     const url = resolveUrl(baseUrl, link.getAttribute("href") ?? "");
-    if (!submissionFiles.some(file => file.url === url)) submissionFiles.push(fileEntry(cleanNodeText(link) || decodeURIComponent(new URL(url).pathname.split("/").at(-1) || "file"), url, baseUrl));
+    if (!seenSubmissionUrls.has(url)) {
+      seenSubmissionUrls.add(url);
+      submissionFiles.push(fileEntry(cleanNodeText(link) || decodeURIComponent(new URL(url).pathname.split("/").at(-1) || "file"), url, baseUrl));
+    }
   }
   const comments = submissionRoot.querySelectorAll(".comment-list .comment-message").map(node => ({
     author: cleanNodeText(node.querySelector(".user")),
@@ -331,18 +1037,21 @@ export function parseAssignmentHtml(html: string, assignmentId: number, baseUrl:
     time: cleanNodeText(node.querySelector(".time")),
   })).filter(comment => comment.text && !comment.text.includes("___content___"));
   const state = submissionRoot.querySelector(".submissionstatussubmitted") ? "submitted" : submissionRoot.querySelector(".submissionstatusdraft") ? "draft" : undefined;
-  const due = extractLabeledText(html, "Due:", labels);
+  const due = extractLabeledText(root, "Due:", labels);
+  const rootTable = tableCellLookup(root);
+  const feedbackTable = feedback ? tableCellLookup(feedback) : null;
   const feedbackFiles = feedback ? parseFeedbackFiles(feedback, baseUrl) : [];
   const criteria = feedback ? parseFeedbackCriteria(feedback) : [];
-  const feedbackComments = feedback ? findTableValue(feedback.toString(), "Feedback comments", labels) : "";
+  const feedbackComments = feedbackTable ? lookupTableValue(feedbackTable, "Feedback comments", labels) : "";
+  const introHtml = root.querySelector("#intro")?.innerHTML ?? "";
   return {
     id: assignmentId,
-    name: pageTitle(html),
-    ...activityContext(html),
+    name: pageTitle(root),
+    ...activityContext(root),
     due_pretty: due,
-    description: htmlToStructuredContent(root.querySelector("#intro")?.innerHTML ?? "", baseUrl).text,
-    extension_due: findTableValue(html, "Extension due date", labels),
-    cutoff: findTableValue(html, "Cut-off date", labels),
+    description: introHtml ? htmlToStructuredContent(introHtml, baseUrl).text : "",
+    extension_due: lookupTableValue(rootTable, "Extension due date", labels),
+    cutoff: lookupTableValue(rootTable, "Cut-off date", labels),
     ...(state ? { submission_state: state } : {}),
     submission: {
       ...(textNode ? { text: htmlToStructuredContent(textNode.innerHTML, baseUrl).text, text_html: textNode.innerHTML } : {}),
@@ -350,12 +1059,12 @@ export function parseAssignmentHtml(html: string, assignmentId: number, baseUrl:
       comments,
     },
     feedback: { comments: feedbackComments, files: feedbackFiles, criteria },
-    submission_status: findTableValue(html, "Submission status", labels),
-    grading_status: findTableValue(html, "Grading status", labels),
-    time_remaining: findTableValue(html, "Time remaining", labels),
-    grade: findTableValue(html, "Grade", labels),
-    graded_on: feedback ? findTableValue(feedback.toString(), "Graded on", labels) : "",
-    graded_by: feedback ? findTableValue(feedback.toString(), "Graded by", labels) : "",
+    submission_status: lookupTableValue(rootTable, "Submission status", labels),
+    grading_status: lookupTableValue(rootTable, "Grading status", labels),
+    time_remaining: lookupTableValue(rootTable, "Time remaining", labels),
+    grade: lookupTableValue(rootTable, "Grade", labels),
+    graded_on: feedbackTable ? lookupTableValue(feedbackTable, "Graded on", labels) : "",
+    graded_by: feedbackTable ? lookupTableValue(feedbackTable, "Graded by", labels) : "",
     feedback_comments: feedbackComments,
     criteria,
     file_entries: [...parseIntroAttachments(root, baseUrl), ...feedbackFiles],
@@ -363,8 +1072,8 @@ export function parseAssignmentHtml(html: string, assignmentId: number, baseUrl:
   };
 }
 
-export function assignmentCommentUrl(html: string, baseUrl: string): string | undefined {
-  const root = parse(html);
+export function assignmentCommentUrl(html: string | HTMLElement, baseUrl: string): string | undefined {
+  const root = asMainRoot(html);
   if (Number(cleanNodeText(root.querySelector(".comment-link-count"))) <= 0) return undefined;
   const href = root.querySelector("a.showcommentsnonjs[href]")?.getAttribute("href");
   if (!href) return undefined;
@@ -394,10 +1103,13 @@ function parseFeedbackCriteria(feedback: HTMLElement): FeedbackCriterion[] {
 // student's own submission, so the pluginfile file area is the only reliable marker.
 function parseIntroAttachments(root: HTMLElement, baseUrl: string): FileEntry[] {
   const entries: FileEntry[] = [];
+  const seen = new Set<string>();
   for (const link of root.querySelectorAll('a[href*="/mod_assign/introattachment/"]')) {
     const url = resolveUrl(baseUrl, link.getAttribute("href") ?? "");
+    if (seen.has(url)) continue;
+    seen.add(url);
     const name = cleanNodeText(link) || decodeURIComponent(new URL(url).pathname.split("/").at(-1) || "file");
-    if (!entries.some((entry) => entry.url === url)) entries.push(fileEntry(name, url, baseUrl));
+    entries.push(fileEntry(name, url, baseUrl));
   }
   return entries;
 }
@@ -405,40 +1117,45 @@ function parseIntroAttachments(root: HTMLElement, baseUrl: string): FileEntry[] 
 // Feedback files and annotated PDFs both arrive as plain pluginfile links in the feedback table.
 function parseFeedbackFiles(feedback: HTMLElement, baseUrl: string): FileEntry[] {
   const entries: FileEntry[] = [];
+  const seen = new Set<string>();
   for (const link of feedback.querySelectorAll('a[href*="pluginfile.php"]')) {
     const url = resolveUrl(baseUrl, link.getAttribute("href") ?? "");
+    if (seen.has(url)) continue;
+    seen.add(url);
     // "View annotated PDF..." is a prompt, not a name; the path carries the real filename.
     const label = cleanNodeText(link);
     const name = /\.\w{1,5}$/u.test(label) ? label : decodeURIComponent(new URL(url).pathname.split("/").at(-1) || "file");
-    if (!entries.some((entry) => entry.url === url)) entries.push(fileEntry(name, url, baseUrl));
+    entries.push(fileEntry(name, url, baseUrl));
   }
   return entries;
 }
 
-export function parseQuizHtml(html: string, quizId: number, baseUrl: string, labels?: SiteLabels): Quiz {
-  const root = parse(html);
+export function parseQuizHtml(html: string | HTMLElement, quizId: number, baseUrl: string, labels?: SiteLabels): Quiz {
+  const root = asMainRoot(html);
+  const paragraphs = root.querySelectorAll("p").map((p) => cleanNodeText(p));
+  const rootTable = tableCellLookup(root);
   return {
     id: quizId,
-    name: pageTitle(html),
-    ...activityContext(html),
-    opens_pretty: extractLabeledText(html, "Opens:", labels),
-    closes_pretty: extractLabeledText(html, "Closes:", labels),
-    attempts_allowed: labeledParagraph(root, "Attempts allowed:", labels),
-    time_limit: labeledParagraph(root, "Time limit:", labels),
+    name: pageTitle(root),
+    ...activityContext(root),
+    opens_pretty: extractLabeledText(root, "Opens:", labels),
+    closes_pretty: extractLabeledText(root, "Closes:", labels),
+    attempts_allowed: labeledParagraphFromLines(paragraphs, "Attempts allowed:", labels),
+    time_limit: labeledParagraphFromLines(paragraphs, "Time limit:", labels),
     availability: cleanText(root.textContent.match(/This quiz is currently[^\n]+/i)?.[0] ?? ""),
-    grade: findTableValue(html, "Grade", labels),
+    grade: lookupTableValue(rootTable, "Grade", labels),
     attempts: parseQuizAttempts(root, baseUrl, labels),
     url: `${baseUrl.replace(/\/$/, "")}/mod/quiz/view.php?id=${quizId}`,
   };
 }
 
 // Quiz info lines are sibling paragraphs, so whole-page text runs them together.
-function labeledParagraph(root: HTMLElement, label: string, labels?: SiteLabels): string {
-  const prefixes = labelTexts(label, labels).map(text => text.replace(/\s*[:：]$/u, ""));
-  for (const p of root.querySelectorAll("p")) {
-    const line = cleanNodeText(p);
+function labeledParagraphFromLines(lines: readonly string[], label: string, labels?: SiteLabels): string {
+  const prefixes = labelTexts(label, labels).map(text => text.replace(/\s*[:：]$/u, "").toLowerCase());
+  for (const line of lines) {
+    const lower = line.toLowerCase();
     for (const prefix of prefixes) {
-      if (line.toLowerCase().startsWith(prefix.toLowerCase())) return cleanText(line.slice(prefix.length).replace(/^\s*[:：]/u, ""));
+      if (lower.startsWith(prefix)) return cleanText(line.slice(prefix.length).replace(/^\s*[:：]/u, ""));
     }
   }
   return "";
@@ -461,15 +1178,15 @@ function parseQuizAttempts(root: HTMLElement, baseUrl: string, labels?: SiteLabe
   return attempts;
 }
 
-export function parseQuizReviewHtml(html: string, attemptId: number, baseUrl: string, labels?: SiteLabels): QuizAttemptReview {
-  const root = parse(html);
+export function parseQuizReviewHtml(html: string | HTMLElement, attemptId: number, baseUrl: string, labels?: SiteLabels): QuizAttemptReview {
+  const root = asMainRoot(html);
   const summary = labelled(tableValues(root.querySelector("table.quizreviewsummary")), labels);
   const form = root.querySelector("form.questionflagsaveform");
   const url = `${baseUrl.replace(/\/$/, "")}/mod/quiz/review.php?attempt=${attemptId}`;
   return {
     id: attemptId,
     quiz_id: numberQueryValue(form?.getAttribute("action") ?? "", "cmid") ?? 0,
-    course_id: parseCourseIdFromPageHtml(html) ?? 0,
+    course_id: parseCourseIdFromPageHtml(root) ?? 0,
     status: summary("Status"),
     started: summary("Started"),
     completed: summary("Completed"),
@@ -481,41 +1198,127 @@ export function parseQuizReviewHtml(html: string, attemptId: number, baseUrl: st
   };
 }
 
-// The question type is the second class on div.que ("que multichoice deferredfeedback complete").
+// Single-pass DOM scan per question avoids ~13 separate CSS selector walks across every div.que.
 function parseQuizQuestion(que: HTMLElement): QuizQuestion {
-  const answer = que.querySelector(".answer");
-  // Choice questions keep the learner's picks as checked inputs; free-text types print the text.
-  const picked = answer?.querySelectorAll("input:checked, input[checked]").map((input) => {
-    const label = input.getAttribute("aria-labelledby");
-    return cleanTableCell(label ? que.querySelector(`[id="${label}"]`) : input.parentNode);
-  }).filter(Boolean) ?? [];
-  // Short answers and numbers sit in a read-only input's value; the gap layout puts that input inside .qtext.
-  const typed = cleanText(que.querySelector('input[type="text"], input[type="number"]')?.getAttribute("value") ?? "");
-  const selects = que.querySelectorAll("select");
-  const selected = selects.map(select => cleanNodeText(select.querySelector("option[selected]"))).filter(Boolean);
-  const response = selects.length ? selected.join("; ") : picked.length ? picked.join("; ") : typed || blockText(answer?.querySelector(".qtype_essay_response") ?? answer);
-  return {
-    number: Number(cleanNodeText(que.querySelector(".qno")) || 0),
-    type: que.classList.value[1] ?? "",
-    state: cleanNodeText(que.querySelector(".info .state")),
-    mark: cleanNodeText(que.querySelector(".info .grade")).replace(/^Mark\s+/u, ""),
-    text: blockText(que.querySelector(".qtext")),
-    response: response.replace(/\s*Word count: \d+$/u, ""),
-    correct: blockText(que.querySelector(".rightanswer")).replace(/^The correct answers? (?:is|are):?\s*/iu, "").replace(/^'(.*)'\.?$/u, "$1"),
-    feedback: blockText(que.querySelector(".outcome .feedback")),
+  let infoNode: HTMLElement | null = null;
+  let qnoNode: HTMLElement | null = null;
+  let stateNode: HTMLElement | null = null;
+  let gradeNode: HTMLElement | null = null;
+  let qtextNode: HTMLElement | null = null;
+  let answerNode: HTMLElement | null = null;
+  let essayNode: HTMLElement | null = null;
+  let feedbackNode: HTMLElement | null = null;
+  let rightAnswerNode: HTMLElement | null = null;
+  let typedValue = "";
+  const checkedInputs: HTMLElement[] = [];
+  const selects: HTMLElement[] = [];
+  const byId = new Map<string, HTMLElement>();
+
+  const walk = (node: HTMLElement, inInfo: boolean, inAnswer: boolean, inOutcome: boolean): void => {
+    for (const child of node.childNodes) {
+      if (child.nodeType !== 1) continue;
+      const el = child as HTMLElement;
+      const tag = el.tagName;
+      const idAttr = el.rawAttrs ? el.getAttribute("id") : undefined;
+      if (idAttr) byId.set(idAttr, el);
+      const cls = el.rawAttrs ? el.getAttribute("class") : undefined;
+
+      if (tag === "INPUT") {
+        const typeAttr = el.getAttribute("type")?.toLowerCase();
+        if (inAnswer && el.hasAttribute("checked")) {
+          checkedInputs.push(el);
+        }
+        if (!typedValue && (typeAttr === "text" || typeAttr === "number")) {
+          typedValue = cleanText(el.getAttribute("value") ?? "");
+        }
+        continue;
+      }
+      if (tag === "SELECT") {
+        selects.push(el);
+        continue;
+      }
+
+      let nextInfo = inInfo;
+      let nextAnswer = inAnswer;
+      let nextOutcome = inOutcome;
+      if (cls) {
+        if (!infoNode && hasClassToken(cls, "info")) { infoNode = el; nextInfo = true; }
+        if (nextInfo) {
+          if (!qnoNode && hasClassToken(cls, "qno")) qnoNode = el;
+          if (!stateNode && hasClassToken(cls, "state")) stateNode = el;
+          if (!gradeNode && hasClassToken(cls, "grade")) gradeNode = el;
+        } else if (!qnoNode && hasClassToken(cls, "qno")) {
+          qnoNode = el;
+        }
+        if (!qtextNode && hasClassToken(cls, "qtext")) qtextNode = el;
+        if (!answerNode && hasClassToken(cls, "answer")) { answerNode = el; nextAnswer = true; }
+        if (nextAnswer && !essayNode && hasClassToken(cls, "qtype_essay_response")) essayNode = el;
+        if (hasClassToken(cls, "outcome")) nextOutcome = true;
+        if (nextOutcome && !feedbackNode && hasClassToken(cls, "feedback")) feedbackNode = el;
+        if (!rightAnswerNode && hasClassToken(cls, "rightanswer")) rightAnswerNode = el;
+      }
+      walk(el, nextInfo, nextAnswer, nextOutcome);
+    }
   };
+  walk(que, false, false, false);
+
+  const picked = checkedInputs.map((input) => {
+    const label = input.getAttribute("aria-labelledby");
+    return cleanTableCell(label ? byId.get(label) : input.parentNode);
+  }).filter(Boolean);
+  const selected = selects.map((select) => {
+    for (const child of select.childNodes) {
+      if (child.nodeType === 1 && (child as HTMLElement).tagName === "OPTION" && (child as HTMLElement).hasAttribute("selected")) {
+        return cleanNodeText(child as HTMLElement);
+      }
+    }
+    return cleanNodeText(select.querySelector("option[selected]"));
+  }).filter(Boolean);
+  const response = selects.length ? selected.join("; ") : picked.length ? picked.join("; ") : typedValue || blockText(essayNode ?? answerNode);
+  return {
+    number: Number(cleanNodeText(qnoNode) || 0),
+    type: que.classList.value[1] ?? "",
+    state: cleanNodeText(stateNode),
+    mark: cleanNodeText(gradeNode).replace(/^Mark\s+/u, ""),
+    text: blockText(qtextNode),
+    response: response.replace(/\s*Word count: \d+$/u, ""),
+    correct: blockText(rightAnswerNode).replace(/^The correct answers? (?:is|are):?\s*/iu, "").replace(/^'(.*)'\.?$/u, "$1"),
+    feedback: blockText(feedbackNode),
+  };
+}
+
+function hasClassToken(cls: string, token: string): boolean {
+  const len = token.length;
+  let pos = cls.indexOf(token);
+  while (pos >= 0) {
+    const beforeOk = pos === 0 || cls.charCodeAt(pos - 1) <= 32;
+    const afterIdx = pos + len;
+    const afterOk = afterIdx === cls.length || cls.charCodeAt(afterIdx) <= 32;
+    if (beforeOk && afterOk) return true;
+    pos = cls.indexOf(token, pos + 1);
+  }
+  return false;
 }
 
 // Essays and feedback are paragraphs; joining them without a break glues sentences together.
 export function blockText(node: HTMLElement | null | undefined): string {
   if (!node) return "";
-  return cleanTableCell(parse(node.toString().replace(/<br\s*\/?>|<\/(?:p|div|li|h\d|tr)>/giu, "$& ")));
+  if (node.nodeType === 1 && isUnwantedCellElement(node)) return "";
+  const parts: string[] = [];
+  collectFilteredText(node, isUnwantedCellElement, true, parts);
+  return cleanText(parts.join("").replace("( Empty )", "(Empty)"));
 }
 
 /** Looks a summary row up by its English label or the site's own text for it. */
 function labelled(values: Record<string, string>, labels?: SiteLabels): (label: string) => string {
   const byKey = new Map(Object.entries(values).map(([key, value]) => [labelKey(key), value]));
-  return label => labelTexts(label, labels).map(text => byKey.get(labelKey(text))).find(value => value !== undefined) ?? "";
+  return label => {
+    for (const text of labelTexts(label, labels)) {
+      const hit = byKey.get(labelKey(text));
+      if (hit !== undefined) return hit;
+    }
+    return "";
+  };
 }
 
 function tableValues(table: HTMLElement | null | undefined): Record<string, string> {
@@ -527,8 +1330,28 @@ function tableValues(table: HTMLElement | null | undefined): Record<string, stri
   return values;
 }
 
-export function parseResourceHtml(html: string, resourceId: number, baseUrl: string): Resource {
-  const root = parse(html);
+/** Indexes the first cell for each normalized row label in a single pass. */
+function tableCellLookup(root: HTMLElement): Map<string, HTMLElement> {
+  const map = new Map<string, HTMLElement>();
+  for (const row of root.querySelectorAll("tr")) {
+    const cells = row.querySelectorAll("th, td");
+    if (cells.length < 2) continue;
+    const key = labelKey(cleanNodeText(cells[0]));
+    if (key && !map.has(key)) map.set(key, cells[1]);
+  }
+  return map;
+}
+
+function lookupTableValue(map: Map<string, HTMLElement>, label: string, labels?: SiteLabels): string {
+  for (const text of labelTexts(label, labels)) {
+    const cell = map.get(labelKey(text));
+    if (cell) return cleanTableCell(cell);
+  }
+  return "";
+}
+
+export function parseResourceHtml(html: string | HTMLElement, resourceId: number, baseUrl: string): Resource {
+  const root = asMainRoot(html);
   const link = root.querySelector(".resourceworkaround a[href], .resourcecontent a[href], a.resourceworkaround[href]");
   const embed = root.querySelector(".resourcecontent iframe[src], .resourcecontent object[data], .resourcecontent embed[src]");
   const rawUrl = link?.getAttribute("href") || embed?.getAttribute("src") || embed?.getAttribute("data") || "";
@@ -536,8 +1359,8 @@ export function parseResourceHtml(html: string, resourceId: number, baseUrl: str
   const targetName = cleanNodeText(link) || (targetUrl ? decodeURIComponent(new URL(targetUrl).pathname.split("/").at(-1) || "file") : "");
   return {
     id: resourceId,
-    name: pageTitle(html),
-    ...activityContext(html),
+    name: pageTitle(root),
+    ...activityContext(root),
     target_name: targetName,
     target_url: targetUrl,
     file_entries: targetName && targetUrl ? [fileEntry(targetName, targetUrl, baseUrl)] : [],
@@ -545,25 +1368,25 @@ export function parseResourceHtml(html: string, resourceId: number, baseUrl: str
   };
 }
 
-export function parseLinkHtml(html: string, linkId: number, baseUrl: string): Link {
-  const root = parse(html);
+export function parseLinkHtml(html: string | HTMLElement, linkId: number, baseUrl: string): Link {
+  const root = asMainRoot(html);
   const link = root.querySelector(".urlworkaround a[href], .mod_url-content a[href], .externalurl a[href]");
   return {
     id: linkId,
-    name: pageTitle(html),
-    ...activityContext(html),
+    name: pageTitle(root),
+    ...activityContext(root),
     target_url: link?.getAttribute("href") ?? "",
     url: `${baseUrl.replace(/\/$/, "")}/mod/url/view.php?id=${linkId}`,
   };
 }
 
-export function parsePageHtml(html: string, pageId: number, baseUrl: string): Page {
-  const root = parse(html);
+export function parsePageHtml(html: string | HTMLElement, pageId: number, baseUrl: string): Page {
+  const root = asMainRoot(html);
   const content = first(root, [".box.generalbox", ".activity-description", "[data-region='page-content']", "main"]);
   return {
     id: pageId,
-    name: pageTitle(html),
-    ...activityContext(html),
+    name: pageTitle(root),
+    ...activityContext(root),
     content_text: content ? htmlToStructuredContent(content.innerHTML, baseUrl).text : "",
     url: `${baseUrl.replace(/\/$/, "")}/mod/page/view.php?id=${pageId}`,
   };
@@ -573,8 +1396,8 @@ export function parsePageHtml(html: string, pageId: number, baseUrl: string): Pa
 // read the same on every request, so it drops what Moodle stamps per view: the book's
 // "Printed by <you> · Date <now>" box and the print link. Scripts go too; a page that
 // redirects in the browser would otherwise redirect the saved copy.
-export function parseSavedDocumentHtml(html: string, baseUrl: string): HTMLElement | undefined {
-  const root = parse(html);
+export function parseSavedDocumentHtml(html: string | HTMLElement, baseUrl: string): HTMLElement | undefined {
+  const root = asMainRoot(html);
   const content = first(root, [".book", "[role='main']", "#region-main"]);
   if (!content || !cleanNodeText(content)) return undefined;
   for (const node of content.querySelectorAll(".book_info, .hidden-print, script, meta, link, noscript")) node.remove();
@@ -590,34 +1413,36 @@ export function parseSavedDocumentHtml(html: string, baseUrl: string): HTMLEleme
   return content;
 }
 
-export function parseFolderHtml(html: string, folderId: number, baseUrl: string): Folder {
-  const root = parse(html);
-  const fileEntries = root.querySelectorAll(".foldertree a[href], .fp-filename-icon a[href]")
-    .map((link) => {
-      const name = cleanNodeText(link);
-      const url = resolveUrl(baseUrl, link.getAttribute("href") ?? "");
-      return name && url ? fileEntry(name, url, baseUrl) : null;
-    })
-    .filter((entry): entry is FileEntry => entry !== null)
-    .filter((entry, index, entries) => entries.findIndex((candidate) => candidate.url === entry.url) === index);
+export function parseFolderHtml(html: string | HTMLElement, folderId: number, baseUrl: string): Folder {
+  const root = asMainRoot(html);
+  const seenUrls = new Set<string>();
+  const fileEntries: FileEntry[] = [];
+  for (const link of root.querySelectorAll(".foldertree a[href], .fp-filename-icon a[href]")) {
+    const name = cleanNodeText(link);
+    const url = resolveUrl(baseUrl, link.getAttribute("href") ?? "");
+    if (!name || !url || seenUrls.has(url)) continue;
+    seenUrls.add(url);
+    fileEntries.push(fileEntry(name, url, baseUrl));
+  }
   return {
     id: folderId,
-    name: pageTitle(html),
-    ...activityContext(html),
+    name: pageTitle(root),
+    ...activityContext(root),
     files: unique(fileEntries.map((entry) => entry.name)),
     file_entries: fileEntries,
     url: `${baseUrl.replace(/\/$/, "")}/mod/folder/view.php?id=${folderId}`,
   };
 }
 
-export function parseForumDiscussionHtml(html: string, baseUrl: string, discussionId: number): ForumDiscussion {
-  const root = parse(html);
+export function parseForumDiscussionHtml(html: string | HTMLElement, baseUrl: string, discussionId: number): ForumDiscussion {
+  const root = asMainRoot(html);
   let postElements = root.querySelectorAll("div.forumpost[data-post-id]");
   if (!postElements.length) {
     postElements = root.querySelectorAll("article[data-post-id]");
   }
 
-  const [groupId, groupName] = parseForumDiscussionGroupHtml(html);
+  const [groupId, groupName] = parseForumDiscussionGroupHtml(root);
+  const baseNoSlash = baseUrl.replace(/\/$/, "");
   const posts: ForumPost[] = [];
 
   for (const element of postElements) {
@@ -631,16 +1456,11 @@ export function parseForumDiscussionHtml(html: string, baseUrl: string, discussi
     );
     const header = first(element, ["header", ".header"]);
     const subject = cleanNodeText(
-      firstDefined([
-        header ? first(header, ["h3"]) : null,
-        first(element, ["h3", "[data-region='post-title']"]),
-      ]),
+      (header ? header.querySelector("h3") : null) ?? first(element, ["h3", "[data-region='post-title']"]),
     );
     const authorLink =
-      firstDefined([
-        header ? first(header, ['a[href*="/user/"]']) : null,
-        first(element, ['a[href*="/user/"]', 'a[href*="/user/profile.php"]']),
-      ]) ?? null;
+      (header ? header.querySelector('a[href*="/user/"]') : null)
+      ?? first(element, ['a[href*="/user/"]', 'a[href*="/user/profile.php"]']);
     const messageElement = first(element, [
       ".post-content-container",
       ".content",
@@ -673,8 +1493,8 @@ export function parseForumDiscussionHtml(html: string, baseUrl: string, discussi
       unread: false,
       is_deleted: false,
       is_private_reply: false,
-      url: `${baseUrl.replace(/\/$/, "")}/mod/forum/discuss.php?d=${discussionId}#p${postId}`,
-      reply_url: `${baseUrl.replace(/\/$/, "")}/mod/forum/post.php?reply=${postId}#mformforum`,
+      url: `${baseNoSlash}/mod/forum/discuss.php?d=${discussionId}#p${postId}`,
+      reply_url: `${baseNoSlash}/mod/forum/post.php?reply=${postId}#mformforum`,
     });
   }
 
@@ -682,16 +1502,16 @@ export function parseForumDiscussionHtml(html: string, baseUrl: string, discussi
     id: discussionId,
     subject: posts[0]?.subject ?? "",
     course_id: 0,
-    forum_id: parseForumViewCmidFromDiscussionHtml(html) ?? 0,
+    forum_id: parseForumViewCmidFromDiscussionHtml(root) ?? 0,
     group_id: groupId,
     group_name: groupName,
-    url: `${baseUrl.replace(/\/$/, "")}/mod/forum/discuss.php?d=${discussionId}`,
+    url: `${baseNoSlash}/mod/forum/discuss.php?d=${discussionId}`,
     posts,
   };
 }
 
-export function parseForumViewCmidFromDiscussionHtml(html: string): number | null {
-  const root = parse(html);
+export function parseForumViewCmidFromDiscussionHtml(html: string | HTMLElement): number | null {
+  const root = asRoot(html);
   const link = first(root, ['a[href*="/mod/forum/view.php?id="]', 'a[href*="mod/forum/view.php?id="]']);
   const href = link?.getAttribute("href") ?? "";
   if (!href) {
@@ -704,17 +1524,12 @@ export function parseForumViewCmidFromDiscussionHtml(html: string): number | nul
   return numericQueryValue(url, "id");
 }
 
-export function parseForumDiscussionRefsHtml(html: string, baseUrl: string): ForumDiscussionRef[] {
-  const root = parse(html);
+export function parseForumDiscussionRefsHtml(html: string | HTMLElement, baseUrl: string): ForumDiscussionRef[] {
+  const root = asMainRoot(html);
   const refs: ForumDiscussionRef[] = [];
   const seen = new Set<number>();
-  const links = [
-    ...root.querySelectorAll('a[href*="/mod/forum/discuss.php?d="]'),
-    ...root.querySelectorAll('a[href*="mod/forum/discuss.php?d="]'),
-    ...root.querySelectorAll('a[href*="discuss.php?d="]'),
-  ];
 
-  for (const link of links) {
+  for (const link of root.querySelectorAll('a[href*="discuss.php?d="]')) {
     const href = link.getAttribute("href") ?? "";
     const url = parseMaybeUrl(href, baseUrl);
     if (!url || !url.pathname.endsWith("/mod/forum/discuss.php")) {
@@ -725,7 +1540,8 @@ export function parseForumDiscussionRefsHtml(html: string, baseUrl: string): For
       continue;
     }
     const subject = cleanNodeText(link);
-    if (!subject || ["permalink", "discuss"].includes(subject.toLowerCase())) {
+    const subjectLower = subject.toLowerCase();
+    if (!subject || subjectLower === "permalink" || subjectLower === "discuss") {
       continue;
     }
     seen.add(discussionId);
@@ -745,8 +1561,8 @@ export function parseForumDiscussionRefsHtml(html: string, baseUrl: string): For
   return refs;
 }
 
-export function parseForumGroupsHtml(html: string): Array<[number, string]> {
-  const root = parse(html);
+export function parseForumGroupsHtml(html: string | HTMLElement): Array<[number, string]> {
+  const root = asRoot(html);
   const select = first(root, ["form#selectgroup select[name='group']", "select[name='group']"]);
   if (!select) {
     return [];
@@ -770,12 +1586,12 @@ export function parseForumGroupsHtml(html: string): Array<[number, string]> {
   return groups;
 }
 
-export function parseForumGroupIdsHtml(html: string): number[] {
+export function parseForumGroupIdsHtml(html: string | HTMLElement): number[] {
   return parseForumGroupsHtml(html).map(([groupId]) => groupId);
 }
 
-export function parseForumDiscussionGroupHtml(html: string): [number, string] {
-  const root = parse(html);
+export function parseForumDiscussionGroupHtml(html: string | HTMLElement): [number, string] {
+  const root = asRoot(html);
   const groupId = safeInt(root.querySelector("form#mformforum input[name='groupid']")?.getAttribute("value"));
   return [groupId, selectedGroupName(root, groupId)];
 }
@@ -805,7 +1621,7 @@ function moodleDocsErrorCode(root: HTMLElement): string | undefined {
 }
 
 function cleanNodeText(node: HTMLElement | null | undefined): string {
-  return cleanText(node?.textContent ?? "");
+  return node ? cleanText(node.textContent) : "";
 }
 
 function first(root: HTMLElement, selectors: string[]): HTMLElement | null {
@@ -816,10 +1632,6 @@ function first(root: HTMLElement, selectors: string[]): HTMLElement | null {
     }
   }
   return null;
-}
-
-function firstDefined<T>(items: Array<T | null | undefined>): T | null {
-  return items.find((item): item is T => item !== null && item !== undefined) ?? null;
 }
 
 function safeInt(value: unknown): number {
@@ -872,8 +1684,7 @@ function extractSitename(root: HTMLElement): string {
   return title.includes("|") ? title.split("|").at(-1)?.trim() ?? title : title;
 }
 
-function pageTitle(html: string): string {
-  const root = parse(html);
+function pageTitle(root: HTMLElement): string {
   const heading = cleanNodeText(root.querySelector("h1"));
   // Boost puts the activity name in the page's h1; Classic and the themes built on it keep
   // the course name there and open the main region with the activity's h2. The document
@@ -892,9 +1703,8 @@ function endIn(text: string, part: string): number {
   return at < 0 ? -1 : at + part.length;
 }
 
-function activityContext(html: string): { course_id: number; course_name: string; section_name: string } {
-  const root = parse(html);
-  const context = { course_id: parseCourseIdFromPageHtml(html) ?? 0, course_name: "", section_name: "" };
+function activityContext(root: HTMLElement): { course_id: number; course_name: string; section_name: string } {
+  const context = { course_id: parseCourseIdFromPageHtml(root) ?? 0, course_name: "", section_name: "" };
   const breadcrumbs = root.querySelectorAll('nav[aria-label="Breadcrumb"] a[href], #page-navbar .breadcrumb a[href]');
   const links = breadcrumbs.length ? breadcrumbs : root.querySelectorAll('a[href*="/course/view.php?id="]');
   for (const link of links) {
@@ -915,8 +1725,7 @@ function activityContext(html: string): { course_id: number; course_name: string
   return context;
 }
 
-function extractLabeledText(html: string, label: string, labels?: SiteLabels): string {
-  const root = parse(html);
+function extractLabeledText(root: HTMLElement, label: string, labels?: SiteLabels): string {
   const wanted = new Set(labelTexts(label, labels).map(labelKey));
   for (const node of root.querySelectorAll("strong, b")) {
     const text = cleanNodeText(node);
@@ -929,28 +1738,16 @@ function extractLabeledText(html: string, label: string, labels?: SiteLabels): s
   return "";
 }
 
-function findTableValue(html: string, label: string, labels?: SiteLabels): string {
-  const root = parse(html);
-  const wanted = new Set(labelTexts(label, labels).map(labelKey));
-  for (const row of root.querySelectorAll("tr")) {
-    const cells = row.querySelectorAll("th, td");
-    if (wanted.has(labelKey(cleanNodeText(cells[0])))) {
-      return cleanTableCell(cells[1]);
-    }
-  }
-  return "";
-}
-
 function cleanTableCell(node: HTMLElement | null | undefined): string {
   if (!node) {
     return "";
   }
-  const clone = parse(node.toString());
-  // A user without a picture gets initials in a span; they would run into the name.
-  for (const unwanted of clone.querySelectorAll(".action-menu, .dropdown, .hidden, .accesshide, .userinitials, script, style")) {
-    unwanted.remove();
+  if (node.nodeType === 1 && isUnwantedCellElement(node)) {
+    return "";
   }
-  return cleanText(clone.textContent.replace("( Empty )", "(Empty)"));
+  const parts: string[] = [];
+  collectFilteredText(node, isUnwantedCellElement, false, parts);
+  return cleanText(parts.join("").replace("( Empty )", "(Empty)"));
 }
 
 function numberQueryValue(href: string, key: string): number | null {

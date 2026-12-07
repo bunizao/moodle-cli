@@ -1,4 +1,5 @@
 import type { Course, Overview } from "./models.js";
+import { mapLimit } from "./concurrency.js";
 import { MoodleGatewayError, type MoodleGateway } from "./mcp/gateway.js";
 import { intentContracts, type ToolName } from "./intent-contract.js";
 import { currentSection, ReferenceError, resolveSection, resolveUnit, searchSections, sectionLabels, sectionTree, splitUnitPhrase, tokensMatch, withChildSections, type SearchMatch } from "./resolve.js";
@@ -6,13 +7,8 @@ import { activityRow, dueRow, isoTime, itemRow, postRow, stripEmpty, timezoneFor
 import { hasGrade, pageGradeReports } from "./grades.js";
 import { isSiteUrl } from "./site-root.js";
 
-// Bounded fan-out: these calls hit a live Moodle, so unit lists run a few at a time
-// instead of all at once or one after another.
-async function inParallel<T, R>(items: readonly T[], size: number, run: (item: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = [];
-  for (let index = 0; index < items.length; index += size) results.push(...await Promise.all(items.slice(index, index + size).map(run)));
-  return results;
-}
+// Bounded sliding-window fan-out so slow Moodle units never stall faster ones.
+const inParallel = mapLimit;
 
 type CourseDetail = Awaited<ReturnType<MoodleGateway["getCourse"]>>;
 
@@ -51,16 +47,21 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
   async function find(query: string, ref?: string | number, types?: string[], threads = true): Promise<SearchMatch[]> {
     const units = await selected(ref);
     const rows: SearchMatch[] = [];
-    for (const [index, { sections }] of (await inParallel(units, 5, c => courseDetail(c.id))).entries()) {
+    for (const [index, { sections }] of (await inParallel(units, 6, c => courseDetail(c.id))).entries()) {
       rows.push(...searchSections(units[index], sections, query === "*" ? "" : query));
     }
     // Thread subjects are a fallback to avoid a forum crawl for ordinary file/activity queries.
     if (!rows.length && threads && (!types || types.includes("thread"))) {
-      for (const c of units) {
-        for (const forum of await gateway.listForums({ courseId: c.id })) {
-          for (const thread of await gateway.listThreads?.(forum.id) ?? []) {
-            if (tokensMatch(thread.subject, query)) rows.push({ id: thread.id, name: thread.subject, type: "thread", unit_id: c.id, unit_code: c.shortname || c.fullname, section_id: 0, section: "", score: 50 });
-          }
+      const unitForums = await inParallel(units, 6, async c => ({ c, forums: await gateway.listForums({ courseId: c.id }) }));
+      const pairs = unitForums.flatMap(({ c, forums }) => forums.map(forum => ({ c, forum })));
+      const threadBatches = await inParallel(pairs, 6, async ({ c, forum }) => ({
+        c,
+        threads: await gateway.listThreads?.(forum.id) ?? [],
+      }));
+      for (const { c, threads: forumThreads } of threadBatches) {
+        const unitCode = c.shortname || c.fullname;
+        for (const thread of forumThreads) {
+          if (tokensMatch(thread.subject, query)) rows.push({ id: thread.id, name: thread.subject, type: "thread", unit_id: c.id, unit_code: unitCode, section_id: 0, section: "", score: 50 });
         }
       }
     }
@@ -88,31 +89,34 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
     throw new ReferenceError(matches.length ? "ambiguous" : "not_found", `${matches.length ? "Several items match" : "No item matches"} '${raw}'.`, matches.map(({ id, name, type, unit_code }) => ({ id, name, type, code: unit_code })));
   }
 
-  async function run(name: ToolName, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
-    const input = intentContracts[name].input.parse(args) as Record<string, unknown>;
+  async function run(name: ToolName, args: Record<string, unknown> = {}, options?: { parsed?: boolean }): Promise<Record<string, unknown>> {
+    const input = (options?.parsed ? args : intentContracts[name].input.parse(args)) as Record<string, unknown>;
     const ref = input.unit as string | number | undefined;
     const limit = Number(input.limit ?? 20);
     let result: unknown;
     switch (name) {
       case "messages": {
         if (!gateway.getConversations) throw new ReferenceError("not_found", "This gateway cannot read messages.", []);
-        const conversations = await gateway.getConversations(limit, Number(input.offset));
-        result = { timezone: await timezone(), conversations, returned: conversations.length, offset: Number(input.offset) }; break;
+        const [conversations, tz] = await Promise.all([gateway.getConversations(limit, Number(input.offset)), timezone()]);
+        result = { timezone: tz, conversations, returned: conversations.length, offset: Number(input.offset) }; break;
       }
       case "conversation": {
         if (!gateway.getConversation) throw new ReferenceError("not_found", "This gateway cannot read messages.", []);
-        result = { timezone: await timezone(), conversation: await gateway.getConversation(Number(input.conversation_id), limit, Number(input.offset)) }; break;
+        const [conversation, tz] = await Promise.all([gateway.getConversation(Number(input.conversation_id), limit, Number(input.offset)), timezone()]);
+        result = { timezone: tz, conversation }; break;
       }
       case "calendar": {
         if (!gateway.getCalendar) throw new ReferenceError("not_found", "This gateway cannot read the calendar.", []);
-        const events = await gateway.getCalendar(Number(input.days), ref === undefined ? undefined : (await course(ref)).id);
-        result = { timezone: await timezone(), events, total: events.length }; break;
+        const tzPromise = timezone();
+        const courseId = ref === undefined ? undefined : (await course(ref)).id;
+        const [events, tz] = await Promise.all([gateway.getCalendar(Number(input.days), courseId), tzPromise]);
+        result = { timezone: tz, events, total: events.length }; break;
       }
-      case "units": { const rows = await courses(); const tz = await timezone(); result = { units: rows.slice(0, limit).map(c => unitRow(c, tz)), total: rows.length }; break; }
+      case "units": { const [rows, tz] = await Promise.all([courses(), timezone()]); result = { units: rows.slice(0, limit).map(c => unitRow(c, tz)), total: rows.length }; break; }
       case "unit": {
+        const tzPromise = timezone();
         const c = await course(ref!);
-        const { sections } = await courseDetail(c.id);
-        const tz = await timezone();
+        const [{ sections }, tz] = await Promise.all([courseDetail(c.id), tzPromise]);
         const chosen = input.section !== undefined ? resolveSection(input.section as string | number, sections) : undefined;
         // The index lists what the course page shows at the top level, counting nested
         // children in their parent; a chosen section brings its children, whose labels
@@ -131,10 +135,19 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
         const threads = activity.type === "forum" ? await gateway.listThreads?.(id) : undefined;
         let due: Record<string, unknown> = {};
         if (["assign", "quiz"].includes(activity.type)) {
-          const unitId = (activity as { course_id?: number }).course_id;
-          const todo = await (unitId ? unitDeadlines(unitId, 365) : overview(365).then(o => o.todo)).catch(() => []);
-          const dates = todo.filter(t => dueRow(t, []).activity_id === id);
-          if (dates.length === 1) due = { due_at: dates[0].due_at, due: isoTime(dates[0].due_at, await timezone()) };
+          const existingDueAt = (activity as { due_at?: string | number }).due_at;
+          if (existingDueAt) {
+            const epoch = typeof existingDueAt === "number" ? existingDueAt : Date.parse(existingDueAt) / 1000;
+            if (Number.isFinite(epoch) && epoch > 0) due = { due: isoTime(epoch, await timezone()) };
+          } else {
+            const unitId = (activity as { course_id?: number }).course_id;
+            const [todo, tz] = await Promise.all([
+              (unitId ? unitDeadlines(unitId, 365) : overview(365).then(o => o.todo)).catch(() => []),
+              timezone().catch(() => "UTC"),
+            ]);
+            const dates = todo.filter(t => dueRow(t, []).activity_id === id);
+            if (dates.length === 1) due = { due_at: dates[0].due_at, due: isoTime(dates[0].due_at, tz) };
+          }
         }
         result = { item: { ...itemRow(activity), ...due }, threads: threads?.slice(0, 20).map(t => ({ id: t.id, name: t.subject })), total: threads?.length };
         break;
@@ -149,8 +162,8 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
         break;
       }
       case "home": case "due": {
-        const data = name === "due" && gateway.getDue
-          ? { user: await user(), courses: await courses(), todo: await gateway.getDue(Number(input.days)), errors: [] }
+        const data: Overview = name === "due" && gateway.getDue
+          ? await Promise.all([user(), courses(), gateway.getDue(Number(input.days))]).then(([u, c, todo]): Overview => ({ user: u, courses: c, todo, errors: [] }))
           : await overview(Number(input.days));
         const tz = timezoneFor(data.user?.timezone);
         const target = ref === undefined ? undefined : await course(ref);
@@ -158,7 +171,7 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
         const due = todos.slice(0, name === "home" ? 5 : limit).map(t => dueRow(t, data.courses, tz.timezone));
         if (name === "due") { if (data.errors.length) throw new Error("Moodle could not load the complete deadline list."); result = { due, total: todos.length }; break; }
         const errors = [...data.errors];
-        const units = await inParallel(data.courses, 5, async c => {
+        const units = await inParallel(data.courses, 6, async c => {
           try { return { id: c.id, code: c.shortname, name: c.fullname, current_section: compactCurrent((await courseDetail(c.id)).sections) }; }
           catch { errors.push(`Could not load sections for unit ${c.id}.`); return { id: c.id, code: c.shortname, name: c.fullname }; }
         });
@@ -171,7 +184,7 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
         const units = await selected(ref);
         const mode = input.graded_only ? "graded" : input.mode;
         const types = input.types as string[] | undefined;
-        const reports = await inParallel(units, 5, async c => {
+        const reports = await inParallel(units, 6, async c => {
           const g = await gateway.getGrades({ courseId: c.id });
           const scoped = g.items.filter(i => !types?.length || types.includes(i.modname));
           const graded = scoped.filter(i => hasGrade(i.grade)).length;
@@ -183,9 +196,10 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
         }
         const { pages, ...pagination } = pageGradeReports(reports, limit, Number(input.offset));
         const needsDue = pages.some(r => r.items.some(i => !hasGrade(i.grade)));
-        const tz = needsDue ? await timezone() : "UTC";
-        const rows = await inParallel(pages, 5, async r => {
+        const tzPromise = needsDue ? timezone() : Promise.resolve("UTC");
+        const rows = await inParallel(pages, 6, async r => {
           const todo = r.items.some(i => !hasGrade(i.grade)) ? await unitDeadlines(r.c.id, 365) : [];
+          const tz = await tzPromise;
           const items = r.items.map(i => {
             const matches = todo.filter(t => (t.activity_name || t.name) === i.name);
             const due = matches.length === 1 && !hasGrade(i.grade) ? matches[0].due_at : undefined;
@@ -196,12 +210,28 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
         result = { grades: rows, total: units.length, mode, ...pagination }; break;
       }
       case "news": {
-        const units = await selected(ref);
-        const tz = await timezone();
+        const tzPromise = timezone();
+        let units: Course[];
+        let rawForums: Awaited<ReturnType<NonNullable<MoodleGateway["listNewsForums"]>>>;
+        let tz: string;
+        if (ref === undefined) {
+          [units, rawForums, tz] = await Promise.all([
+            courses(),
+            gateway.listNewsForums?.(undefined) ?? Promise.resolve([]),
+            tzPromise,
+          ]);
+        } else {
+          const c = await course(ref);
+          units = [c];
+          [rawForums, tz] = await Promise.all([
+            gateway.listNewsForums?.(c.id) ?? Promise.resolve([]),
+            tzPromise,
+          ]);
+        }
         const byUnit = new Map(units.map(c => [c.id, c]));
         // One forum listing call covers every unit; the site answers with an array.
-        const forums = (await gateway.listNewsForums?.(ref === undefined ? undefined : units[0].id) ?? []).filter(f => byUnit.has(f.course_id));
-        const listings = (await inParallel(forums, 3, async forum => ({ c: byUnit.get(forum.course_id)!, forum, threads: await gateway.listThreads?.(forum.id) ?? [] }))).filter(l => l.threads.length);
+        const forums = rawForums.filter(f => byUnit.has(f.course_id));
+        const listings = (await inParallel(forums, 6, async forum => ({ c: byUnit.get(forum.course_id)!, forum, threads: await gateway.listThreads?.(forum.id) ?? [] }))).filter(l => l.threads.length);
         const total = listings.reduce((sum, listing) => sum + listing.threads.length, 0);
         // Forum views are newest first. Read one head per forum, then always take the
         // newest head and advance only that forum, so a page costs about forums + limit
@@ -214,7 +244,7 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
           return { time: first?.time_created ?? 0, row: { id: t.id, name: t.subject, unit_id: listing.c.id, unit_code: listing.c.shortname || listing.c.fullname, forum_id: listing.forum.id, post: first ? postRow(first, t.subject, tz) : undefined } };
         };
         const cursors = listings.map(() => 0);
-        const heads: Array<Awaited<ReturnType<typeof load>> | undefined> = await inParallel(listings, 5, l => load(l, 0));
+        const heads: Array<Awaited<ReturnType<typeof load>> | undefined> = await inParallel(listings, 6, l => load(l, 0));
         const rows: Array<Awaited<ReturnType<typeof load>>["row"]> = [];
         while (rows.length < limit) {
           let best = -1;
@@ -227,15 +257,16 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
         result = { news: rows, total }; break;
       }
       case "thread": {
-        const thread = await gateway.getThread({ discussionId: Number(input.discussion_id) });
-        const tz = await timezone();
+        const [thread, tz] = await Promise.all([gateway.getThread({ discussionId: Number(input.discussion_id) }), timezone()]);
         result = { thread: { id: thread.id, name: thread.subject, unit_id: thread.course_id, forum_id: thread.forum_id, url: thread.url, posts: thread.posts.slice(Number(input.offset), Number(input.offset) + limit).map(p => postRow(p, thread.subject, tz)), posts_total: thread.posts.length, offset: input.offset } }; break;
       }
       case "search_forums": {
         const unitId = ref === undefined ? input.courseId as number | undefined : (await course(ref)).id;
-        const rows = await gateway.searchForums({ query: String(input.query), courseId: unitId, forumId: input.forumId as number | undefined, includePostText: true, titlesOnly: Boolean(input.titlesOnly), unreadOnly: Boolean(input.unreadOnly), sortBy: input.sortBy as "relevance" | "recent", maxForums: Number(input.maxForums), maxDiscussionsPerForum: Number(input.maxDiscussionsPerForum), limit: Number.MAX_SAFE_INTEGER });
+        const [rows, units] = await Promise.all([
+          gateway.searchForums({ query: String(input.query), courseId: unitId, forumId: input.forumId as number | undefined, includePostText: true, titlesOnly: Boolean(input.titlesOnly), unreadOnly: Boolean(input.unreadOnly), sortBy: input.sortBy as "relevance" | "recent", maxForums: Number(input.maxForums), maxDiscussionsPerForum: Number(input.maxDiscussionsPerForum), limit: Number.MAX_SAFE_INTEGER }),
+          courses(),
+        ]);
         const page = rows.slice(0, limit);
-        const units = await courses();
         result = { results: page.map(r => ({ unit_id: r.course_id, forum_id: r.forum_id, discussion_id: r.discussion_id, name: r.discussion_subject, post_id: r.post_id, snippet: input.includePostText ? r.snippet : undefined, url: r.url, time_created: r.time_created })), total: rows.length, forums: Object.fromEntries(page.map(r => [r.forum_id, r.forum_name])), units: Object.fromEntries(page.map(r => [r.course_id, units.find(c => c.id === r.course_id)?.shortname || r.course_name])), scope: { max_forums: input.maxForums, max_discussions_per_forum: input.maxDiscussionsPerForum } }; break;
       }
       case "file": {

@@ -51,32 +51,35 @@ export async function browserCookieStores(options: CookieStoreOptions = {}): Pro
     return [];
   }
   const home = options.homeDir ?? homedir();
-  const stores: CookieStore[] = [];
-  const add = async (browser: string, path: string) => {
-    if (await probe(path, constants.F_OK)) {
-      stores.push({ browser, path, readable: await probe(path, constants.R_OK) });
-    }
+  const check = async (browser: string, path: string): Promise<CookieStore | null> => {
+    if (!(await probe(path, constants.F_OK))) return null;
+    return { browser, path, readable: await probe(path, constants.R_OK) };
   };
 
-  for (const [browser, directory] of CHROMIUM_ROOTS) {
+  const chromiumTasks = CHROMIUM_ROOTS.map(async ([browser, directory]) => {
     const root = join(home, "Library/Application Support", directory);
-    for (const profile of await chromiumProfiles(root)) {
-      for (const file of CHROMIUM_FILES) {
-        await add(browser, join(root, profile, file));
-      }
-    }
-  }
+    const profiles = await chromiumProfiles(root);
+    const results = await Promise.all(
+      profiles.flatMap((profile) => CHROMIUM_FILES.map((file) => check(browser, join(root, profile, file)))),
+    );
+    return results.filter((store): store is CookieStore => store !== null);
+  });
 
   const firefoxRoot = join(home, "Library/Application Support/Firefox/Profiles");
-  for (const profile of await readdir(firefoxRoot).catch(() => [] as string[])) {
-    await add("Firefox", join(firefoxRoot, profile, "cookies.sqlite"));
-  }
+  const firefoxTask = readdir(firefoxRoot)
+    .catch(() => [] as string[])
+    .then((profiles) => Promise.all(profiles.map((profile) => check("Firefox", join(firefoxRoot, profile, "cookies.sqlite")))))
+    .then((results) => results.filter((store): store is CookieStore => store !== null));
 
-  for (const file of SAFARI_FILES) {
-    await add("Safari", join(home, file));
-  }
+  const safariTask = Promise.all(SAFARI_FILES.map((file) => check("Safari", join(home, file))))
+    .then((results) => results.filter((store): store is CookieStore => store !== null));
 
-  return stores;
+  const [chromiumGroups, firefoxStores, safariStores] = await Promise.all([
+    Promise.all(chromiumTasks),
+    firefoxTask,
+    safariTask,
+  ]);
+  return [...chromiumGroups.flat(), ...firefoxStores, ...safariStores];
 }
 
 /** Stores that exist but cannot be opened. Signing in again cannot fix these. */

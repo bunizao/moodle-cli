@@ -1,9 +1,9 @@
 import { htmlToStructuredContent } from "./html-utils.js";
+import { mapLimit } from "./concurrency.js";
 import { listConversations, getConversation, sendMessage, markConversationRead } from "./moodle-messages-core.js";
 import { readCalendar, readCalendarMonth, calendarMonthOf } from "./moodle-calendar-core.js";
 import { resolveUnit } from "./resolve.js";
 import { fetchWithSession } from "./session-fetch.js";
-import { z } from "zod";
 import {
   AJAX_SERVICE_PATH,
   ASSIGN_VIEW_PATH,
@@ -89,6 +89,7 @@ import {
   parseFolderHtml,
   parseGradeOverviewRows,
   parseLinkHtml,
+  parseMainHtml,
   parseMoodleErrorHtml,
   parsePageContext,
   parsePageHtml,
@@ -187,7 +188,26 @@ export interface MoodleClientSessionSnapshot {
   // Services the site has reported as disabled, so later commands skip the dead calls.
   unavailable?: string[];
   user?: UserInfo;
+  siteLabels?: SiteLabels;
+  coursesCache?: { at: number; courses: Course[] };
 }
+
+export interface ReadCache {
+  get<T>(kind: string, key: string, ttlMs: number): Promise<T | undefined>;
+  set(kind: string, key: string, value: unknown): Promise<void>;
+  invalidate?(kind?: string): Promise<void>;
+}
+
+const READ_CACHE_TTL_MS = {
+  siteInfo: 5 * 60 * 1000,
+  courses: 5 * 60 * 1000,
+  courseContents: 5 * 60 * 1000,
+  grades: 5 * 60 * 1000,
+  newsForums: 3 * 60 * 1000,
+  calendar: 2 * 60 * 1000,
+  todo: 2 * 60 * 1000,
+  overview: 2 * 60 * 1000,
+} as const;
 
 export interface MoodleClientCoreOptions {
   fetchImpl?: typeof fetch;
@@ -197,31 +217,58 @@ export interface MoodleClientCoreOptions {
   userid?: number;
   userInfo?: UserInfo;
   unavailable?: string[];
+  siteLabels?: SiteLabels;
+  coursesCache?: { at: number; courses: Course[] };
+  readCache?: ReadCache;
+  now?: () => number;
+  cacheTtlMs?: number;
   errorAdapter?: MoodleClientErrorAdapter;
   clearSessionCache?: () => Promise<void>;
   writeSessionCache?: (session: MoodleClientSessionSnapshot) => Promise<void>;
   onLoginRequired?: () => Promise<{ cookie: MoodleSessionCookie; pageContext: PageContext }>;
 }
 
-const AjaxEnvelopeSchema = z.array(
-  z.object({
-    index: z.number().int().nonnegative().optional(),
-    error: z.boolean().optional(),
-    data: z.unknown().optional(),
-    exception: z
-      .object({
-        message: z.string().optional(),
-        errorcode: z.string().optional(),
-      })
-      .passthrough()
-      .optional(),
-  }).passthrough(),
-);
+interface AjaxEnvelopeItem {
+  index?: number;
+  error?: boolean;
+  data?: unknown;
+  exception?: {
+    message?: string;
+    errorcode?: string;
+  };
+}
+
+function parseAjaxEnvelope(value: unknown): AjaxEnvelopeItem[] {
+  if (!Array.isArray(value)) throw new Error("Expected Moodle AJAX envelope array.");
+  for (const item of value) {
+    if (!isRecord(item)) throw new Error("Expected object entry in Moodle AJAX envelope.");
+    if (item.index !== undefined && (typeof item.index !== "number" || !Number.isInteger(item.index) || item.index < 0)) {
+      throw new Error("Invalid index in Moodle AJAX envelope.");
+    }
+    if (item.error !== undefined && typeof item.error !== "boolean") {
+      throw new Error("Invalid error flag in Moodle AJAX envelope.");
+    }
+    if (item.exception !== undefined) {
+      if (!isRecord(item.exception)) throw new Error("Invalid exception in Moodle AJAX envelope.");
+      if (item.exception.message !== undefined && typeof item.exception.message !== "string") {
+        throw new Error("Invalid exception message in Moodle AJAX envelope.");
+      }
+      if (item.exception.errorcode !== undefined && typeof item.exception.errorcode !== "string") {
+        throw new Error("Invalid exception errorcode in Moodle AJAX envelope.");
+      }
+    }
+  }
+  return value as AjaxEnvelopeItem[];
+}
 
 export class MoodleClientCore {
   readonly baseUrl: string;
+  private readonly now: () => number;
+  private readonly cacheTtlMs: number;
+  private readonly readCache?: ReadCache;
+  private siteInfoCache?: { at: number; info: Promise<UserInfo> };
   private coursesCache?: { at: number; courses: Promise<Course[]> };
-  private readonly contentsCache = new Map<number, Promise<Section[]>>();
+  private readonly contentsCache = new Map<number, { at: number; sections: Promise<Section[]> }>();
   private readonly unavailable: Set<string>;
   private readonly unavailableListeners = new Set<(name: string) => void>();
   private fetchImpl: typeof fetch;
@@ -236,15 +283,40 @@ export class MoodleClientCore {
   // Reads run in parallel and Moodle rejects them all at once; they must share one
   // reauthentication. The generation tells a late rejection that a newer session exists.
   private authGeneration = 0;
+  private cacheGeneration = 0;
+  private diskInvalidation: Promise<void> = Promise.resolve();
   private reauthInFlight?: Promise<void>;
   private readonly forum: ForumModule;
   private labels?: Promise<SiteLabels>;
+  private resolvedLabels?: SiteLabels;
+  private resolvedCourses?: { at: number; courses: Course[] };
+  private calendarGregorian?: boolean;
+  private gradeOverviewCache?: { at: number; rows: Promise<Record<number, { course_name: string; grade: string; url: string }>> };
 
   constructor(baseUrl: string, options: MoodleClientCoreOptions | string) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
     const resolvedOptions: MoodleClientCoreOptions = typeof options === "string"
       ? { cookie: { name: "MoodleSession", value: options } }
       : options;
+    this.now = resolvedOptions.now ?? Date.now;
+    this.cacheTtlMs = resolvedOptions.cacheTtlMs ?? 60_000;
+    const rawReadCache = resolvedOptions.readCache;
+    this.readCache = rawReadCache
+      ? {
+          get: async <T>(kind: string, key: string, ttlMs: number): Promise<T | undefined> => {
+            await this.awaitDiskInvalidation();
+            return rawReadCache.get<T>(kind, key, ttlMs);
+          },
+          set: async <T>(kind: string, key: string, value: T): Promise<void> => {
+            const gen = this.cacheGeneration;
+            const authGen = this.authGeneration;
+            await this.awaitDiskInvalidation();
+            if (this.cacheGeneration !== gen || this.authGeneration !== authGen) return;
+            await rawReadCache.set(kind, key, value);
+          },
+          ...(rawReadCache.invalidate ? { invalidate: () => rawReadCache.invalidate!() } : {}),
+        }
+      : undefined;
     this.fetchImpl = resolvedOptions.fetchImpl ?? ((input, init) => fetch(input, init));
     this.cookie = resolvedOptions.cookie;
     this.sesskey = resolvedOptions.pageContext?.sesskey ?? resolvedOptions.sesskey ?? null;
@@ -253,6 +325,14 @@ export class MoodleClientCore {
       ?? resolvedOptions.userInfo
       ?? (this.userid ? placeholderUserInfo(this.baseUrl, this.userid) : null);
     this.unavailable = new Set(resolvedOptions.unavailable ?? []);
+    if (resolvedOptions.siteLabels && Object.keys(resolvedOptions.siteLabels).length) {
+      this.resolvedLabels = resolvedOptions.siteLabels;
+      this.labels = Promise.resolve(resolvedOptions.siteLabels);
+    }
+    if (resolvedOptions.coursesCache) {
+      this.resolvedCourses = resolvedOptions.coursesCache;
+      this.coursesCache = { at: resolvedOptions.coursesCache.at, courses: Promise.resolve(resolvedOptions.coursesCache.courses) };
+    }
     this.clearSessionCache = resolvedOptions.clearSessionCache;
     this.writeSessionCache = resolvedOptions.writeSessionCache;
     this.errors = resolvedOptions.errorAdapter ?? DEFAULT_ERROR_ADAPTER;
@@ -266,20 +346,139 @@ export class MoodleClientCore {
       getPage: (path, params) => this.get(path, params),
       getCourses: () => this.getCourses(),
       getCourseContents: (courseId) => this.getCourseContents(courseId),
+      now: this.now,
+      cacheTtlMs: this.cacheTtlMs,
+      readCache: this.readCache,
+      cacheScope: () => String(this.userid ?? 0),
+      cacheVersion: () => `${this.authGeneration}:${this.cacheGeneration}:${this.userid ?? 0}`,
     });
   }
 
+  private async cachedRead<T>(
+    kind: string,
+    key: string,
+    ttlMs: number,
+    load: () => Promise<T>,
+    shouldCache: (value: T) => boolean = () => true,
+  ): Promise<T> {
+    if (this.readCache) {
+      await this.ensureSession();
+      const diskAuthGen = this.authGeneration;
+      const diskCacheGen = this.cacheGeneration;
+      const diskUserId = this.userid;
+      if (diskUserId) {
+        const hit = await this.readCache.get<T>(kind, `${diskUserId}:${key}`, ttlMs);
+        if (
+          hit !== undefined
+          && this.authGeneration === diskAuthGen
+          && this.cacheGeneration === diskCacheGen
+          && this.userid === diskUserId
+        ) {
+          return hit;
+        }
+      }
+    }
+    const startAuthGen = this.authGeneration;
+    const startCacheGen = this.cacheGeneration;
+    const startUserId = this.userid;
+    const value = await load();
+    const currentUserId = this.userid;
+    if (
+      this.readCache
+      && currentUserId
+      && this.authGeneration === startAuthGen
+      && this.cacheGeneration === startCacheGen
+      && (startUserId === null || currentUserId === startUserId)
+      && shouldCache(value)
+    ) {
+      void this.readCache.set(kind, `${currentUserId}:${key}`, value);
+    }
+    return value;
+  }
+
+  private clearInMemoryCaches(): void {
+    this.cacheGeneration += 1;
+    this.coursesCache = undefined;
+    this.resolvedCourses = undefined;
+    this.contentsCache.clear();
+    this.gradeOverviewCache = undefined;
+    this.forum.clearCache();
+  }
+
+  private invalidateDiskReadCache(): Promise<void> {
+    if (!this.readCache?.invalidate) return Promise.resolve();
+    const pending = this.diskInvalidation
+      .catch(() => {})
+      .then(() => this.readCache?.invalidate?.())
+      .catch(() => {});
+    this.diskInvalidation = pending;
+    return pending;
+  }
+
+  private async awaitDiskInvalidation(): Promise<void> {
+    let current: Promise<void>;
+    do {
+      current = this.diskInvalidation;
+      await current;
+    } while (this.diskInvalidation !== current);
+  }
+
+  private async invalidateReadCaches(): Promise<void> {
+    this.clearInMemoryCaches();
+    await this.invalidateDiskReadCache();
+  }
+
   async getSiteInfo(): Promise<UserInfo> {
+    const now = this.now();
+    if (!this.siteInfoCache || now - this.siteInfoCache.at > this.cacheTtlMs) {
+      const startAuthGen = this.authGeneration;
+      const entry = { at: now, info: this.fetchSiteInfo() };
+      this.siteInfoCache = entry;
+      entry.info.then(() => {
+        if (this.authGeneration !== startAuthGen && this.siteInfoCache === entry) {
+          this.siteInfoCache = undefined;
+        }
+      }, () => {
+        if (this.siteInfoCache === entry) this.siteInfoCache = undefined;
+      });
+    }
+    return this.siteInfoCache.info;
+  }
+
+  private async fetchSiteInfo(): Promise<UserInfo> {
     await this.ensureSession();
+    const diskAuthGen = this.authGeneration;
+    const diskCacheGen = this.cacheGeneration;
+    const diskUserId = this.userid;
+    if (this.readCache && diskUserId) {
+      const hit = await this.readCache.get<UserInfo>("siteInfo", `${diskUserId}:self`, READ_CACHE_TTL_MS.siteInfo);
+      if (
+        hit?.fullname
+        && this.authGeneration === diskAuthGen
+        && this.cacheGeneration === diskCacheGen
+        && this.userid === diskUserId
+      ) {
+        this.userInfo = hit;
+        return hit;
+      }
+    }
+    const startAuthGen = this.authGeneration;
+    const startCacheGen = this.cacheGeneration;
+    const startUserId = this.userid;
     try {
       if (this.noteIfUnavailable(FUNC_GET_SITE_INFO) && this.userInfo?.fullname) return this.userInfo;
       const data = await this.call(FUNC_GET_SITE_INFO);
       if (isRecord(data) && "userid" in data) {
         const info = parseUserInfo(data);
-        this.sesskey = typeof data.sesskey === "string" ? data.sesskey : this.sesskey;
-        this.userid = info.userid;
-        this.userInfo = info;
-        await this.writeCache();
+        if (this.authGeneration === startAuthGen && (startUserId === null || this.userid === startUserId)) {
+          this.sesskey = typeof data.sesskey === "string" ? data.sesskey : this.sesskey;
+          this.userid = info.userid;
+          this.userInfo = info;
+          if (this.readCache && this.userid && this.cacheGeneration === startCacheGen) {
+            void this.readCache.set("siteInfo", `${this.userid}:self`, info);
+          }
+          await this.writeCache(startAuthGen, info.userid);
+        }
         return info;
       }
     } catch (error) {
@@ -291,13 +490,21 @@ export class MoodleClientCore {
     if (this.userInfo?.fullname) {
       return this.userInfo;
     }
+    const dashAuthGen = this.authGeneration;
+    const dashCacheGen = this.cacheGeneration;
+    const dashUserId = this.userid;
     const html = await this.get(DASHBOARD_PATH);
     const context = parsePageContext(html, this.baseUrl);
     if (!context.user_info.fullname && this.userInfo) {
       return this.userInfo;
     }
-    this.applyContext(context);
-    await this.writeCache();
+    if (this.authGeneration === dashAuthGen && (dashUserId === null || this.userid === dashUserId)) {
+      this.applyContext(context);
+      if (this.readCache && this.userid && this.cacheGeneration === dashCacheGen) {
+        void this.readCache.set("siteInfo", `${this.userid}:self`, context.user_info);
+      }
+      await this.writeCache(dashAuthGen, this.userid);
+    }
     return context.user_info;
   }
 
@@ -305,28 +512,56 @@ export class MoodleClientCore {
   // disable the enrolment service pay three requests for each answer. A short memo
   // keeps one command to one round trip without pinning a server to stale enrolments.
   async getCourses(): Promise<Course[]> {
-    if (!this.coursesCache || Date.now() - this.coursesCache.at > 60_000) {
-      this.coursesCache = { at: Date.now(), courses: this.fetchCourses() };
+    const now = this.now();
+    if (!this.coursesCache || now - this.coursesCache.at > this.cacheTtlMs) {
+      const startAuthGen = this.authGeneration;
+      const startCacheGen = this.cacheGeneration;
+      const startUserId = this.userid;
+      const entry = {
+        at: now,
+        courses: this.fetchCourses().then((courses) => {
+          if (
+            this.coursesCache === entry
+            && this.authGeneration === startAuthGen
+            && this.cacheGeneration === startCacheGen
+            && (startUserId === null || this.userid === startUserId)
+          ) {
+            this.resolvedCourses = { at: now, courses };
+            void this.writeCache(startAuthGen, this.userid);
+          }
+          return courses;
+        }),
+      };
+      this.coursesCache = entry;
+      try {
+        return await entry.courses;
+      } catch (error) {
+        if (this.coursesCache === entry) this.coursesCache = undefined;
+        throw error;
+      }
     }
+    const entry = this.coursesCache;
     try {
-      return await this.coursesCache.courses;
+      return await entry.courses;
     } catch (error) {
-      this.coursesCache = undefined;
+      if (this.coursesCache === entry) this.coursesCache = undefined;
       throw error;
     }
   }
 
   private async fetchCourses(): Promise<Course[]> {
-    await this.ensureSession();
-    try {
-      const data = await this.call(FUNC_GET_COURSES, { userid: this.userid });
-      return parseCourses(data);
-    } catch (error) {
-      if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") {
-        throw error;
+    return this.cachedRead("courses", "all", READ_CACHE_TTL_MS.courses, async () => {
+      await this.ensureSession();
+      try {
+        const data = await this.call(FUNC_GET_COURSES, { userid: this.userid });
+        return parseCourses(data);
+      } catch (error) {
+        if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") {
+          throw error;
+        }
+        return this.getCoursesTimeline();
       }
-      return this.getCoursesTimeline();
-    }
+    });
   }
 
   async resolveCourseReference(value: string): Promise<number> {
@@ -336,38 +571,46 @@ export class MoodleClientCore {
   // One command asks for the same unit's sections from several places (resolution,
   // forum listing, screens); fetch once per client and let a failure retry next time.
   async getCourseContents(courseId: number): Promise<Section[]> {
-    const pending = this.contentsCache.get(courseId) ?? this.fetchCourseContents(courseId);
-    this.contentsCache.set(courseId, pending);
+    const now = this.now();
+    const cached = this.contentsCache.get(courseId);
+    const pending = cached && now - cached.at <= this.cacheTtlMs
+      ? cached.sections
+      : this.fetchCourseContents(courseId);
+    if (!cached || cached.sections !== pending) {
+      this.contentsCache.set(courseId, { at: now, sections: pending });
+    }
     try {
       return await pending;
     } catch (error) {
-      if (this.contentsCache.get(courseId) === pending) this.contentsCache.delete(courseId);
+      if (this.contentsCache.get(courseId)?.sections === pending) this.contentsCache.delete(courseId);
       throw error;
     }
   }
 
   private async fetchCourseContents(courseId: number): Promise<Section[]> {
-    await this.ensureSession();
-    try {
-      return this.fillAvailabilityReasons(courseId, parseCourseContents(await this.call(FUNC_GET_COURSE_CONTENTS, { courseid: courseId })));
-    } catch (error) {
-      if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") {
-        throw error;
+    return this.cachedRead("courseContents", String(courseId), READ_CACHE_TTL_MS.courseContents, async () => {
+      await this.ensureSession();
+      try {
+        return this.fillAvailabilityReasons(courseId, parseCourseContents(await this.call(FUNC_GET_COURSE_CONTENTS, { courseid: courseId })));
+      } catch (error) {
+        if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") {
+          throw error;
+        }
       }
-    }
-    try {
-      const sections = parseCourseFormatState(
-        await this.call(FUNC_GET_COURSE_FORMAT_STATE, { courseid: courseId }),
-        this.baseUrl,
-      );
-      if (sections.length) return this.fillAvailabilityReasons(courseId, sections);
-    } catch (error) {
-      if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") {
-        throw error;
+      try {
+        const sections = parseCourseFormatState(
+          await this.call(FUNC_GET_COURSE_FORMAT_STATE, { courseid: courseId }),
+          this.baseUrl,
+        );
+        if (sections.length) return this.fillAvailabilityReasons(courseId, sections);
+      } catch (error) {
+        if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") {
+          throw error;
+        }
       }
-    }
-    const response = await this.get(COURSE_PATH, { id: courseId });
-    return this.scrapeCourseContents(courseId, response);
+      const response = await this.get(COURSE_PATH, { id: courseId });
+      return this.scrapeCourseContents(courseId, response);
+    });
   }
 
   private async fillAvailabilityReasons(courseId: number, sections: Section[]): Promise<Section[]> {
@@ -481,7 +724,7 @@ export class MoodleClientCore {
     await this.ensureSession();
     const result = await this.call(FUNC_UPDATE_ACTIVITY_COMPLETION, { cmid: id, completed });
     if (isRecord(result) && result.status === false) throw this.errors.api("Moodle did not change the activity's completion state.");
-    this.contentsCache.clear();
+    await this.invalidateReadCaches();
     return { id, completion: completed ? 1 : 0 };
   }
 
@@ -494,35 +737,34 @@ export class MoodleClientCore {
   }
 
   async getTodo(limit = 20, days?: number, courseId?: number): Promise<TodoItem[]> {
-    await this.ensureSession();
-    const now = Math.floor(Date.now() / 1000);
-    const window = { timesortfrom: now - 14 * 86400, timesortto: days ? now + days * 86400 : 0 };
-    const timeline = () => this.readActionEvents(FUNC_GET_ACTION_EVENTS, { ...window, limittononsuspendedevents: true }, limit);
-    const unit = (id: number) => this.readActionEvents(FUNC_GET_ACTION_EVENTS_BY_COURSE, { courseid: id, ...window }, limit);
-    // Each calendar service covers for the other when a site disables it: one unit
-    // prefers the per-course service, every unit the timeline. Neither fallback falls
-    // back again, so a site that disables both reports the refusal instead of looping.
-    if (courseId !== undefined) {
+    return this.cachedRead("todo", `${limit}:${days ?? 0}:${courseId ?? "all"}`, READ_CACHE_TTL_MS.todo, async () => {
+      await this.ensureSession();
+      const now = Math.floor(Date.now() / 1000);
+      const window = { timesortfrom: now - 14 * 86400, timesortto: days ? now + days * 86400 : 0 };
+      const timeline = () => this.readActionEvents(FUNC_GET_ACTION_EVENTS, { ...window, limittononsuspendedevents: true }, limit);
+      const unit = (id: number) => this.readActionEvents(FUNC_GET_ACTION_EVENTS_BY_COURSE, { courseid: id, ...window }, limit);
+      // Each calendar service covers for the other when a site disables it: one unit
+      // prefers the per-course service, every unit the timeline. Neither fallback falls
+      // back again, so a site that disables both reports the refusal instead of looping.
+      if (courseId !== undefined) {
+        try {
+          return await unit(courseId);
+        } catch (error) {
+          if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") throw error;
+        }
+        return (await timeline()).filter((item) => item.course_id === courseId);
+      }
       try {
-        return await unit(courseId);
+        return await timeline();
       } catch (error) {
         if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") throw error;
       }
-      return (await timeline()).filter((item) => item.course_id === courseId);
-    }
-    try {
-      return await timeline();
-    } catch (error) {
-      if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") throw error;
-    }
-    // Every unit's first `limit` events hold its share of the overall first `limit`.
-    // A unit that fails fails the list: a deadline list missing a unit reads as complete.
-    const perUnit: TodoItem[][] = [];
-    for (const courses of chunks(await this.getCourses(), 4)) {
-      perUnit.push(...await Promise.all(courses.map((course) => unit(course.id))));
-    }
-    const merged = new Map(perUnit.flat().map((item) => [item.id, item]));
-    return [...merged.values()].sort((a, b) => a.due_at - b.due_at || a.id - b.id).slice(0, limit);
+      // Every unit's first `limit` events hold its share of the overall first `limit`.
+      // A unit that fails fails the list: a deadline list missing a unit reads as complete.
+      const perUnit = await mapLimit(await this.getCourses(), 6, (course) => unit(course.id));
+      const merged = new Map(perUnit.flat().map((item) => [item.id, item]));
+      return [...merged.values()].sort((a, b) => a.due_at - b.due_at || a.id - b.id).slice(0, limit);
+    });
   }
 
   // Moodle caps a calendar page at 50 events and pages by the last event's id.
@@ -557,7 +799,9 @@ export class MoodleClientCore {
   async sendMessage(id: number, text: string, options: { user?: boolean } = {}): Promise<{ id: number }> {
     if (!text.trim()) throw this.errors.usage?.("Message text cannot be empty.") ?? new MoodleClientCoreError("usage", "Message text cannot be empty.");
     await this.ensureSession();
-    return { id: await sendMessage((name, args) => this.call(name, args), id, text, Boolean(options.user)) };
+    const sent = { id: await sendMessage((name, args) => this.call(name, args), id, text, Boolean(options.user)) };
+    await this.invalidateReadCaches();
+    return sent;
   }
 
   async markMessagesRead(conversationId?: number): Promise<{ conversations: number[] }> {
@@ -571,14 +815,33 @@ export class MoodleClientCore {
         if (page.length < 100) break;
       }
     }
-    for (const id of ids) await markConversationRead((name, args) => this.call(name, args), this.userid!, id);
+    await mapLimit(ids, 6, (id) => markConversationRead((name, args) => this.call(name, args), this.userid!, id));
+    await this.invalidateReadCaches();
     return { conversations: ids };
   }
 
   async getCalendar(days = 14, courseId?: number): Promise<CalendarEvent[]> {
     if (!Number.isInteger(days) || days < 1 || days > 365) throw new MoodleClientCoreError("usage", "Calendar days must be between 1 and 365.");
-    await this.ensureSession();
-    return readCalendar((name, args) => this.call(name, args), params => this.get("/calendar/view.php", params), this.baseUrl, days, courseId);
+    return this.cachedRead("calendar", `${days}:${courseId ?? "all"}`, READ_CACHE_TTL_MS.calendar, async () => {
+      await this.ensureSession();
+      const startAuthGen = this.authGeneration;
+      return readCalendar(
+        (name, args) => this.call(name, args),
+        params => this.get("/calendar/view.php", params),
+        this.baseUrl,
+        days,
+        courseId,
+        {
+          gregorian: this.calendarGregorian,
+          timezone: this.userInfo?.timezone,
+          onGregorian: (isGregorian) => {
+            if (this.authGeneration === startAuthGen) {
+              this.calendarGregorian = isGregorian;
+            }
+          },
+        },
+      );
+    });
   }
 
   async getAlerts(limit = 20): Promise<AlertSummary> {
@@ -595,9 +858,20 @@ export class MoodleClientCore {
     await this.ensureSession();
     if (notificationId === undefined) await this.call(FUNC_MARK_ALL_NOTIFICATIONS_READ, { useridto: this.userid });
     else await this.call(FUNC_MARK_NOTIFICATION_READ, { notificationid: notificationId });
+    await this.invalidateReadCaches();
   }
 
   async getOverview(todoLimit = 5, todoDays?: number, alertsLimit = 5): Promise<Overview> {
+    return this.cachedRead(
+      "overview",
+      `${todoLimit}:${todoDays ?? 0}:${alertsLimit}`,
+      READ_CACHE_TTL_MS.overview,
+      async () => this.fetchOverview(todoLimit, todoDays, alertsLimit),
+      (value) => value.errors.length === 0,
+    );
+  }
+
+  private async fetchOverview(todoLimit = 5, todoDays?: number, alertsLimit = 5): Promise<Overview> {
     await this.ensureSession();
     if (todoLimit > 50) {
       const snapshot = await this.getOverview(50, todoDays, alertsLimit);
@@ -670,52 +944,84 @@ export class MoodleClientCore {
   }
 
   async getCourseGrades(courseId: number): Promise<CourseGrades> {
+    return this.cachedRead("grades", String(courseId), READ_CACHE_TTL_MS.grades, async () => this.fetchCourseGrades(courseId));
+  }
+
+  private async fetchCourseGrades(courseId: number): Promise<CourseGrades> {
     await this.ensureSession();
-    const courseHtml = await this.get(COURSE_PATH, { id: courseId });
-    const candidates = [
-      parseCourseGradesUrl(courseHtml, this.baseUrl),
-      `${this.baseUrl}/course/user.php?mode=grade&id=${courseId}&user=${this.userid}`,
-      `${this.baseUrl}${GRADE_REPORT_OVERVIEW_PATH}`,
-      `${this.baseUrl}${GRADE_REPORT_INDEX_PATH}?id=${courseId}`,
-      `${this.baseUrl}${GRADE_REPORT_PATH}?id=${courseId}`,
-    ].filter(Boolean);
+    const overviewUrl = `${this.baseUrl}${GRADE_REPORT_OVERVIEW_PATH}`;
     const seen = new Set<string>();
-    let overviewRows: Record<number, { course_name: string; grade: string; url: string }> = {};
-    for (let index = 0; index < candidates.length; index += 1) {
-      const url = candidates[index];
-      if (seen.has(url)) {
-        continue;
-      }
+    const tryGradeUrl = async (url: string, allowFallbackOnError = false): Promise<{ grades?: CourseGrades; followUrl?: string }> => {
+      if (!url || seen.has(url)) return {};
       seen.add(url);
+      if (url === overviewUrl) {
+        const overviewRows = await this.getGradeOverviewRows();
+        const row = overviewRows[courseId];
+        if (!row) return {};
+        if (row.url && !seen.has(row.url)) return { followUrl: row.url };
+        return {
+          grades: {
+            course_id: courseId,
+            course_name: row.course_name,
+            learner_name: "",
+            total_grade: row.grade,
+            total_range: "",
+            total_percentage: "",
+            items: [],
+          },
+        };
+      }
       let html = "";
       try {
         html = await this.getAbsolute(url);
       } catch (error) {
-        if (this.errors.isApi(error) && error.message.startsWith("HTTP 404")) {
-          continue;
+        if (this.errors.isApi(error) && (allowFallbackOnError || error.message.startsWith("HTTP 404") || error.message.startsWith("HTTP 403"))) {
+          return {};
         }
         throw error;
       }
-      if (hasCourseGradesHtml(html)) {
-        return parseCourseGradesHtml(html, courseId, this.baseUrl);
+      const root = parseMainHtml(html);
+      if (hasCourseGradesHtml(root)) {
+        return { grades: parseCourseGradesHtml(root, courseId, this.baseUrl) };
       }
-      overviewRows = parseGradeOverviewRows(html, this.baseUrl);
+      const overviewRows = parseGradeOverviewRows(root, this.baseUrl);
       const row = overviewRows[courseId];
       if (row) {
-        if (row.url && !seen.has(row.url)) {
-          candidates.push(row.url);
-          continue;
-        }
+        if (row.url && !seen.has(row.url)) return { followUrl: row.url };
         return {
-          course_id: courseId,
-          course_name: row.course_name,
-          learner_name: "",
-          total_grade: row.grade,
-          total_range: "",
-          total_percentage: "",
-          items: [],
+          grades: {
+            course_id: courseId,
+            course_name: row.course_name,
+            learner_name: "",
+            total_grade: row.grade,
+            total_range: "",
+            total_percentage: "",
+            items: [],
+          },
         };
       }
+      return {};
+    };
+
+    // Standard Moodle serves the user grade report directly; skip the extra course page round trip when it answers.
+    const direct = await tryGradeUrl(`${this.baseUrl}${GRADE_REPORT_PATH}?id=${courseId}`, true);
+    if (direct.grades) return direct.grades;
+
+    const candidates: string[] = [];
+    if (direct.followUrl) candidates.push(direct.followUrl);
+    const courseHtml = await this.get(COURSE_PATH, { id: courseId });
+    const linkedGradesUrl = parseCourseGradesUrl(courseHtml, this.baseUrl);
+    if (linkedGradesUrl) candidates.push(linkedGradesUrl);
+    candidates.push(
+      `${this.baseUrl}/course/user.php?mode=grade&id=${courseId}&user=${this.userid}`,
+      overviewUrl,
+      `${this.baseUrl}${GRADE_REPORT_INDEX_PATH}?id=${courseId}`,
+    );
+
+    for (let index = 0; index < candidates.length; index += 1) {
+      const outcome = await tryGradeUrl(candidates[index]!);
+      if (outcome.grades) return outcome.grades;
+      if (outcome.followUrl && !seen.has(outcome.followUrl)) candidates.push(outcome.followUrl);
     }
     return {
       course_id: courseId,
@@ -728,51 +1034,88 @@ export class MoodleClientCore {
     };
   }
 
-  async getAssignment(id: number): Promise<Assignment> {
+  private getGradeOverviewRows(): Promise<Record<number, { course_name: string; grade: string; url: string }>> {
+    const now = this.now();
+    if (!this.gradeOverviewCache || now - this.gradeOverviewCache.at > this.cacheTtlMs) {
+      const rows = (async () => {
+        try {
+          const html = await this.getAbsolute(`${this.baseUrl}${GRADE_REPORT_OVERVIEW_PATH}`);
+          return parseGradeOverviewRows(html, this.baseUrl);
+        } catch (error) {
+          if (this.errors.isApi(error) && error.message.startsWith("HTTP 404")) {
+            return {};
+          }
+          throw error;
+        }
+      })();
+      this.gradeOverviewCache = { at: now, rows };
+      rows.catch(() => {
+        if (this.gradeOverviewCache?.rows === rows) this.gradeOverviewCache = undefined;
+      });
+    }
+    return this.gradeOverviewCache.rows;
+  }
+
+  async getAssignment(id: number, options: { includeLimits?: boolean } = {}): Promise<Assignment> {
     const [html, labels] = await Promise.all([this.getActivityPage(ASSIGN_VIEW_PATH, "assign", id), this.siteLabels()]);
-    const assignment = parseAssignmentHtml(html, id, this.baseUrl, labels);
-    const month = calendarMonthOf(assignment.due_pretty, this.userInfo?.lang);
-    if (month && !assignment.due_at) {
-      try {
-        const events = await readCalendarMonth((name, args) => this.call(name, args), this.baseUrl, month.year, month.month, assignment.course_id || undefined);
-        const matching = events.filter(event => {
-          const url = new URL(event.url);
-          return event.event_type === "due" && url.origin === new URL(this.baseUrl).origin && url.pathname === new URL(assignment.url).pathname && Number(url.searchParams.get("id")) === id;
-        });
-        const dates = new Set(matching.map(event => event.starts_at));
-        if (dates.size === 1) assignment.due_at = new Date(matching[0].starts_at * 1000).toISOString();
-      } catch (error) {
-        // Best effort: a refused or mismatched month leaves the page's own date in place.
-        if (this.errors.isLoginRequired(error) || !this.errors.isApi(error)) throw error;
-      }
+    const root = parseMainHtml(html);
+    const assignment = parseAssignmentHtml(root, id, this.baseUrl, labels);
+    const month = !assignment.due_at ? calendarMonthOf(assignment.due_pretty, this.userInfo?.lang) : undefined;
+    const commentUrl = assignment.submission ? assignmentCommentUrl(root, this.baseUrl) : null;
+    const shouldFetchLimits = options.includeLimits !== false && html.includes("editsubmission");
+
+    const tasks: Array<Promise<void>> = [];
+    if (month) {
+      tasks.push((async () => {
+        try {
+          const events = await readCalendarMonth((name, args) => this.call(name, args), this.baseUrl, month.year, month.month, assignment.course_id || undefined);
+          const baseOrigin = new URL(this.baseUrl).origin;
+          const assignPathname = new URL(assignment.url).pathname;
+          const matching = events.filter(event => {
+            const url = new URL(event.url);
+            return event.event_type === "due" && url.origin === baseOrigin && url.pathname === assignPathname && Number(url.searchParams.get("id")) === id;
+          });
+          const dates = new Set(matching.map(event => event.starts_at));
+          if (dates.size === 1) assignment.due_at = new Date(matching[0].starts_at * 1000).toISOString();
+        } catch (error) {
+          // Best effort: a refused or mismatched month leaves the page's own date in place.
+          if (this.errors.isLoginRequired(error) || !this.errors.isApi(error)) throw error;
+        }
+      })());
     }
     // Limits belong to the edit form; locked submissions should remain readable.
-    if (html.includes("editsubmission")) {
-      try {
-        const editHtml = await this.getAbsolute(`${this.baseUrl}${ASSIGN_VIEW_PATH}?id=${id}&action=editsubmission`);
-        const form = parseSubmissionForm(editHtml, { baseUrl: this.baseUrl, fail: message => this.errors.api(message) });
-        assignment.limits = describeLimits(form);
-      } catch (error) {
-        if (!this.errors.isApi(error) || this.errors.isLoginRequired(error)) throw error;
-      }
+    if (shouldFetchLimits) {
+      tasks.push((async () => {
+        try {
+          const editHtml = await this.getAbsolute(`${this.baseUrl}${ASSIGN_VIEW_PATH}?id=${id}&action=editsubmission`);
+          const form = parseSubmissionForm(editHtml, { baseUrl: this.baseUrl, fail: message => this.errors.api(message) });
+          assignment.limits = describeLimits(form);
+        } catch (error) {
+          if (!this.errors.isApi(error) || this.errors.isLoginRequired(error)) throw error;
+        }
+      })());
     }
-    const commentUrl = assignmentCommentUrl(html, this.baseUrl);
     if (commentUrl && assignment.submission) {
-      const commentsHtml = await this.getAbsolute(commentUrl);
-      assignment.submission.comments = parseAssignmentHtml(commentsHtml, id, this.baseUrl, labels).submission?.comments ?? [];
+      tasks.push((async () => {
+        const commentsHtml = await this.getAbsolute(commentUrl);
+        assignment.submission!.comments = parseAssignmentHtml(commentsHtml, id, this.baseUrl, labels).submission?.comments ?? [];
+      })());
     }
+    if (tasks.length) await Promise.all(tasks);
     return assignment;
   }
 
   async removeAssignmentSubmission(id: number, dryRun = false) {
     await this.ensureSession();
-    return removeAssignmentSubmission({
+    const receipt = await removeAssignmentSubmission({
       baseUrl: this.baseUrl,
       labels: await this.siteLabels(),
       request: (url, init, options) => this.requestAbsolute(url, init, options),
       fail: (message, code) => this.errors.api(message, code),
       usage: (message, hint) => this.errors.usage ? this.errors.usage(message, hint) : new MoodleClientCoreError("usage", message, hint),
     }, id, dryRun);
+    if (!dryRun) await this.invalidateReadCaches();
+    return receipt;
   }
 
   async getQuiz(id: number): Promise<Quiz> {
@@ -788,14 +1131,28 @@ export class MoodleClientCore {
    * dropped request does not fix a long-lived client on English.
    */
   private siteLabels(): Promise<SiteLabels> {
-    this.labels ??= (async () => {
-      await this.ensureSession();
-      return siteLabelsFrom(await this.call(FUNC_GET_STRINGS, { strings: labelRequests() }));
-    })().catch(error => {
-      if (this.errors.isLoginRequired(error)) { this.labels = undefined; throw error; }
-      if (!this.errors.isApi(error) || !error.moodleErrorCode) this.labels = undefined;
-      return {};
-    });
+    if (!this.labels) {
+      const startAuthGen = this.authGeneration;
+      const startCacheGen = this.cacheGeneration;
+      const pending = (async () => {
+        await this.ensureSession();
+        const loaded = siteLabelsFrom(await this.call(FUNC_GET_STRINGS, { strings: labelRequests() }));
+        if (
+          Object.keys(loaded).length
+          && this.authGeneration === startAuthGen
+          && this.cacheGeneration === startCacheGen
+        ) {
+          this.resolvedLabels = loaded;
+          void this.writeCache(startAuthGen, this.userid);
+        }
+        return loaded;
+      })().catch(error => {
+        if (this.errors.isLoginRequired(error)) { if (this.labels === pending) this.labels = undefined; throw error; }
+        if (!this.errors.isApi(error) || !error.moodleErrorCode) { if (this.labels === pending) this.labels = undefined; }
+        return {};
+      });
+      this.labels = pending;
+    }
     return this.labels;
   }
 
@@ -877,13 +1234,15 @@ export class MoodleClientCore {
   /** Uploads files into an assignment and reads the receipt back from the site. */
   async submitAssignment(request: SubmitAssignmentRequest): Promise<SubmissionReceipt> {
     await this.ensureSession();
-    return submitAssignmentFiles({
+    const receipt = await submitAssignmentFiles({
       baseUrl: this.baseUrl,
       labels: await this.siteLabels(),
       request: (url, init, options) => this.requestAbsolute(url, init, options),
       fail: (message, moodleErrorCode) => this.errors.api(message, moodleErrorCode),
       usage: (message, hint) => this.errors.usage ? this.errors.usage(message, hint) : new MoodleClientCoreError("usage", message, hint),
     }, request);
+    if (!request.dryRun) await this.invalidateReadCaches();
+    return receipt;
   }
 
   /** Starts a new attempt, or resumes the one already in progress, and returns its first page. */
@@ -892,7 +1251,9 @@ export class MoodleClientCore {
   }
 
   async startQuizAttempt(quizId: number, options: StartOptions = {}): Promise<AttemptPage> {
-    return startQuizAttempt(await this.quizDeps(), quizId, options);
+    const page = await startQuizAttempt(await this.quizDeps(), quizId, options);
+    await this.invalidateReadCaches();
+    return page;
   }
 
   async getQuizAttemptPage(attemptId: number, quizId: number, page?: number, options: { advance?: boolean } = {}): Promise<AttemptPage> {
@@ -904,12 +1265,16 @@ export class MoodleClientCore {
   }
 
   async answerQuizQuestion(request: AnswerRequest): Promise<AttemptPage> {
-    return answerQuizQuestion(await this.quizDeps(), request);
+    const page = await answerQuizQuestion(await this.quizDeps(), request);
+    await this.invalidateReadCaches();
+    return page;
   }
 
   /** Submits the attempt for grading. Moodle treats this as final. */
   async finishQuizAttempt(attemptId: number, quizId: number): Promise<AttemptFinishReceipt> {
-    return finishQuizAttempt(await this.quizDeps(), attemptId, quizId);
+    const receipt = await finishQuizAttempt(await this.quizDeps(), attemptId, quizId);
+    await this.invalidateReadCaches();
+    return receipt;
   }
 
   private async quizDeps(): Promise<QuizDeps> {
@@ -923,45 +1288,44 @@ export class MoodleClientCore {
   }
 
   async getNewsForums(courseId?: number): Promise<ForumActivityRef[]> {
-    const units = courseId === undefined ? await this.getCourses() : (await this.getCourses()).filter(c => c.id === courseId);
-    const forums: ForumActivityRef[] = [];
-    if (!units.length) return forums;
-    try {
-      await this.ensureSession();
-      const data = await this.call("mod_forum_get_forums_by_courses", { courseids: units.map(c => c.id) });
-      for (const f of Array.isArray(data) ? data : []) {
-        if (!isRecord(f) || f.type !== "news" || typeof f.cmid !== "number") continue;
-        const c = units.find(c => c.id === f.course);
-        forums.push({ id: f.cmid, name: String(f.name || ""), course_id: Number(f.course), course_name: c?.fullname || "", url: `${this.baseUrl}/mod/forum/view.php?id=${f.cmid}` });
+    return this.cachedRead("newsForums", courseId === undefined ? "all" : String(courseId), READ_CACHE_TTL_MS.newsForums, async () => {
+      const units = courseId === undefined ? await this.getCourses() : (await this.getCourses()).filter(c => c.id === courseId);
+      const forums: ForumActivityRef[] = [];
+      if (!units.length) return forums;
+      try {
+        await this.ensureSession();
+        const data = await this.call("mod_forum_get_forums_by_courses", { courseids: units.map(c => c.id) });
+        for (const f of Array.isArray(data) ? data : []) {
+          if (!isRecord(f) || f.type !== "news" || typeof f.cmid !== "number") continue;
+          const c = units.find(c => c.id === f.course);
+          forums.push({ id: f.cmid, name: String(f.name || ""), course_id: Number(f.course), course_name: c?.fullname || "", url: `${this.baseUrl}/mod/forum/view.php?id=${f.cmid}` });
+        }
+        return forums;
+      } catch (error) {
+        if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") throw error;
       }
-      return forums;
-    } catch (error) {
-      if (!this.errors.isApi(error) || error.moodleErrorCode !== "servicenotavailable") throw error;
-    }
-    const candidates = await this.getForums(courseId);
-    // Bounded fan-out: the forum pages are cached for the discussion listing that follows.
-    const flags: boolean[] = [];
-    for (let index = 0; index < candidates.length; index += 4) {
-      flags.push(...await Promise.all(candidates.slice(index, index + 4).map((forum) => this.forum.isNewsForum(forum.id))));
-    }
-    return candidates.filter((_, index) => flags[index]);
+      const candidates = await this.getForums(courseId);
+      // Bounded sliding-window fan-out: the forum pages are cached for the discussion listing that follows.
+      const flags = await mapLimit(candidates, 6, (forum) => this.forum.isNewsForum(forum.id));
+      return candidates.filter((_, index) => flags[index]);
+    });
   }
 
   async replyForumPost(postId: number, text: string, files: SubmitFile[] = []): Promise<ForumPostReceipt> {
     const receipt = await replyForumPost(await this.forumWriteDeps(), postId, text, files);
-    this.forum.clearCache();
+    await this.invalidateReadCaches();
     return receipt;
   }
 
   async createForumDiscussion(forumCmid: number, subject: string, text: string): Promise<ForumPostReceipt> {
     const receipt = await createForumDiscussion(await this.forumWriteDeps(), forumCmid, subject, text);
-    this.forum.clearCache();
+    await this.invalidateReadCaches();
     return receipt;
   }
 
   async setForumSubscription(forumCmid: number, subscribed: boolean): Promise<{ forum_id: number; subscribed: boolean }> {
     const receipt = await setForumSubscription(await this.forumWriteDeps(), forumCmid, subscribed);
-    this.forum.clearCache();
+    await this.invalidateReadCaches();
     return receipt;
   }
 
@@ -976,7 +1340,7 @@ export class MoodleClientCore {
     };
   }
 
-  async getForumDiscussion(discussionId: number, options: { group?: boolean } = {}): Promise<ForumDiscussion> {
+  async getForumDiscussion(discussionId: number, options: { group?: boolean; forumId?: number } = {}): Promise<ForumDiscussion> {
     return this.forum.getForumDiscussion(discussionId, options);
   }
 
@@ -1024,6 +1388,7 @@ export class MoodleClientCore {
   /** Forgets which services earlier sessions found disabled, so the next calls ask the site again. */
   async forgetUnavailableServices(): Promise<void> {
     this.unavailable.clear();
+    await this.invalidateReadCaches();
     await this.writeCache();
   }
 
@@ -1087,7 +1452,7 @@ export class MoodleClientCore {
       throw this.errors.api("Session expired", "servicerequireslogin");
     }
     const body = await response.json();
-    const envelope = AjaxEnvelopeSchema.parse(body);
+    const envelope = parseAjaxEnvelope(body);
     const results = Array<OptionalAjaxBatchResult>(requests.length).fill(undefined);
     for (const [position, item] of envelope.entries()) {
       const index = item.index ?? position;
@@ -1131,10 +1496,12 @@ export class MoodleClientCore {
     if (this.sesskey && this.userid) {
       return;
     }
+    const startAuthGen = this.authGeneration;
     const html = await this.get(DASHBOARD_PATH);
+    if (this.authGeneration !== startAuthGen) return;
     const context = parsePageContext(html, this.baseUrl);
     this.applyContext(context);
-    await this.writeCache();
+    await this.writeCache(startAuthGen, this.userid);
   }
 
   private async get(pathname: string, params: Record<string, string | number> = {}): Promise<string> {
@@ -1196,6 +1563,24 @@ export class MoodleClientCore {
     }
 
     let unresolved = (await this.getCourses()).map((course) => course.id);
+    // Check any already-loaded course contents in memory before hitting the network.
+    const uncached: number[] = [];
+    const now = this.now();
+    for (const id of unresolved) {
+      const cached = this.contentsCache.get(id);
+      if (!cached || now - cached.at > this.cacheTtlMs) {
+        uncached.push(id);
+        continue;
+      }
+      try {
+        const sections = await cached.sections;
+        const found = sections.flatMap((section) => section.activities).find((item) => item.id === activityId);
+        if (found) return { ...found, course_id: id };
+      } catch {
+        uncached.push(id);
+      }
+    }
+    unresolved = uncached;
     let lastError: unknown;
     let searchedCourses = 0;
 
@@ -1256,34 +1641,47 @@ export class MoodleClientCore {
       }
     }
 
-    for (const id of htmlFallbacks) {
-      try {
-        const activity = (await this.scrapeCourseContents(
-          id,
-          await this.get(COURSE_PATH, { id }),
-        )).flatMap((section) => section.activities).find((item) => item.id === activityId);
-        searchedCourses += 1;
-        if (activity) return { ...activity, course_id: id };
-      } catch (error) {
-        if (this.errors.isLoginRequired(error)) throw error;
-        lastError = error;
-      }
+    if (htmlFallbacks.length) {
+      let found: Activity | undefined;
+      let loginError: unknown;
+      let next = 0;
+      const workerCount = Math.min(6, htmlFallbacks.length);
+      await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (!found && !loginError && next < htmlFallbacks.length) {
+          const id = htmlFallbacks[next++]!;
+          try {
+            const activity = (await this.scrapeCourseContents(
+              id,
+              await this.get(COURSE_PATH, { id }),
+            )).flatMap((section) => section.activities).find((item) => item.id === activityId);
+            searchedCourses += 1;
+            if (activity && !found) found = { ...activity, course_id: id };
+          } catch (error) {
+            if (this.errors.isLoginRequired(error)) {
+              loginError = error;
+              return;
+            }
+            lastError = error;
+          }
+        }
+      }));
+      if (loginError) throw loginError;
+      if (found) return found;
     }
     if (!searchedCourses && lastError) throw lastError;
     throw this.errors.notFound(`Activity ${activityId} was not found in the authenticated user's courses.`);
   }
 
   private async scrapeCourseContents(courseId: number, rootHtml: string): Promise<Section[]> {
-    const pages = [rootHtml];
-    for (const section of parseCourseSectionNumbers(rootHtml, courseId)) {
-      if (section !== 0) {
-        pages.push(await this.get(COURSE_PATH, { id: courseId, section }));
-      }
-    }
+    const root = parseMainHtml(rootHtml);
+    const extraSections = parseCourseSectionNumbers(rootHtml, courseId).filter((section) => section !== 0);
+    const extraPages = extraSections.length
+      ? await mapLimit(extraSections, 6, (section) => this.get(COURSE_PATH, { id: courseId, section }))
+      : [];
     const seen = new Set<string>();
     const sections: Section[] = [];
-    for (const html of pages) {
-      for (const section of parseCourseContentsHtml(html, this.baseUrl)) {
+    const collect = (parsed: Section[]) => {
+      for (const section of parsed) {
         // Section 0 has no number to key on; its id and another section's number are
         // different namespaces, and on a young site they collide (id 1, section 1).
         const key = section.id ? `id:${section.id}` : `number:${section.section}`;
@@ -1293,6 +1691,10 @@ export class MoodleClientCore {
         seen.add(key);
         sections.push(section);
       }
+    };
+    collect(parseCourseContentsHtml(root, this.baseUrl));
+    for (const html of extraPages) {
+      collect(parseCourseContentsHtml(html, this.baseUrl));
     }
     return sections;
   }
@@ -1315,10 +1717,21 @@ export class MoodleClientCore {
     }
     await this.clearSessionCache?.();
     const auth = await this.onLoginRequired();
+    // Advance session & cache generations synchronously before publishing the new identity
+    // so in-flight reads from the previous session discard any stale cache or snapshot writes.
+    this.authGeneration += 1;
+    const nextAuthGen = this.authGeneration;
     this.cookie = auth.cookie;
     this.applyContext(auth.pageContext);
-    this.authGeneration += 1;
-    await this.writeCache();
+    this.siteInfoCache = undefined;
+    this.labels = undefined;
+    this.resolvedLabels = undefined;
+    this.calendarGregorian = undefined;
+    this.clearInMemoryCaches();
+    // Schedule disk invalidation synchronously before awaiting so any concurrent
+    // same-user read waits for stale disk entries to be cleared first.
+    await this.invalidateDiskReadCache();
+    await this.writeCache(nextAuthGen, this.userid);
   }
 
   private applyContext(context: PageContext): void {
@@ -1327,7 +1740,9 @@ export class MoodleClientCore {
     this.userInfo = context.user_info;
   }
 
-  private async writeCache(): Promise<void> {
+  private async writeCache(expectedAuthGen?: number, expectedUserId?: number | null): Promise<void> {
+    if (expectedAuthGen !== undefined && this.authGeneration !== expectedAuthGen) return;
+    if (expectedUserId !== undefined && expectedUserId !== null && this.userid !== expectedUserId) return;
     if (this.writeSessionCache && this.sesskey && this.userid) {
       try {
         await this.writeSessionCache({
@@ -1339,6 +1754,8 @@ export class MoodleClientCore {
           userid: this.userid,
           ...(this.unavailable.size ? { unavailable: [...this.unavailable].sort() } : {}),
           ...(this.userInfo?.fullname ? { user: this.userInfo } : {}),
+          ...(this.resolvedLabels ? { siteLabels: this.resolvedLabels } : {}),
+          ...(this.resolvedCourses ? { coursesCache: this.resolvedCourses } : {}),
         });
       } catch {
         return;

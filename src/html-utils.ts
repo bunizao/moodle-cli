@@ -1,4 +1,4 @@
-import { parse } from "node-html-parser";
+import { HTMLElement, parse } from "node-html-parser";
 
 export interface StructuredHtmlContent {
   text: string;
@@ -7,81 +7,148 @@ export interface StructuredHtmlContent {
   tables: Array<{ headers: string[]; rows: string[][] }>;
 }
 
+const BLOCK_TAGS = new Set([
+  "P", "DIV", "LI", "H1", "H2", "H3", "H4", "H5", "H6", "BLOCKQUOTE", "PRE", "TR",
+]);
+
+function normalizeLines(raw: string): string {
+  if (!raw.includes("\n")) return cleanText(raw);
+  return raw
+    .split(/\r?\n/)
+    .map((line) => cleanText(line))
+    .filter(Boolean)
+    .join("\n");
+}
+
+function collectCellText(node: HTMLElement, baseUrl: string, parts: string[]): void {
+  for (const child of node.childNodes) {
+    if (child.nodeType === 3) {
+      parts.push(child.text);
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    const el = child as HTMLElement;
+    const tag = el.tagName;
+    if (tag === "BR") {
+      parts.push("\n");
+    } else if (tag === "IMG") {
+      const src = (el.getAttribute("src") ?? "").trim();
+      if (!src) {
+        parts.push("[image]");
+      } else {
+        const absolute = resolveUrl(baseUrl, src);
+        const label = (el.getAttribute("alt") ?? "").trim() || "image";
+        parts.push(`[${label}] ${absolute}`);
+      }
+    } else {
+      collectCellText(el, baseUrl, parts);
+    }
+  }
+}
+
+function cellText(cell: HTMLElement, baseUrl: string): string {
+  const parts: string[] = [];
+  collectCellText(cell, baseUrl, parts);
+  return cleanText(parts.join(""));
+}
+
 export function htmlToStructuredContent(html: string, baseUrl: string): StructuredHtmlContent {
   if (!html) {
     return { text: "", image_urls: [], links: [], tables: [] };
+  }
+
+  // Plain-text fast path: skip DOM parsing entirely when there are no HTML tags.
+  if (!html.includes("<")) {
+    return { text: normalizeLines(html), image_urls: [], links: [], tables: [] };
   }
 
   const root = parse(html);
   const image_urls: string[] = [];
   const links: Array<{ text: string; url: string }> = [];
   const tables: Array<{ headers: string[]; rows: string[][] }> = [];
+  const parts: string[] = [];
 
-  for (const br of root.querySelectorAll("br")) {
-    br.replaceWith("\n");
-  }
-
-  for (const img of root.querySelectorAll("img")) {
-    const src = (img.getAttribute("src") ?? "").trim();
-    if (!src) {
-      img.replaceWith("[image]");
-      continue;
-    }
-    const absolute = resolveUrl(baseUrl, src);
-    image_urls.push(absolute);
-    const label = (img.getAttribute("alt") ?? "").trim() || "image";
-    img.replaceWith(`[${label}] ${absolute}`);
-  }
-
-  for (const link of root.querySelectorAll("a[href]")) {
-    const href = (link.getAttribute("href") ?? "").trim();
-    if (!href) {
-      continue;
-    }
-    links.push({ text: cleanText(link.textContent), url: resolveUrl(baseUrl, href) });
-  }
-
-  for (const table of root.querySelectorAll("table")) {
-    const headers: string[] = [];
-    const rows: string[][] = [];
-    for (const row of table.querySelectorAll("tr")) {
-      const headerCells = row.querySelectorAll("th");
-      const dataCells = row.querySelectorAll("td");
-      const cells = headerCells.length ? headerCells : dataCells;
-      if (!cells.length) {
+  const walk = (node: HTMLElement): void => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) {
+        parts.push(child.text);
         continue;
       }
-      const values = cells.map((cell) => cleanText(cell.textContent));
-      if (headerCells.length && !headers.length && !rows.length) {
-        headers.push(...values);
-      } else {
-        rows.push(values);
+      if (child.nodeType !== 1) continue;
+      const el = child as HTMLElement;
+      const tag = el.tagName;
+
+      if (tag === "BR") {
+        parts.push("\n");
+        continue;
       }
-    }
-    if (headers.length || rows.length) {
-      tables.push({ headers, rows });
-    }
-  }
 
-  // Block boundaries survive text extraction even when the HTML has no whitespace.
-  for (const block of root.querySelectorAll("p, div, li, h1, h2, h3, h4, h5, h6, blockquote, pre, tr")) {
-    block.insertAdjacentHTML("afterbegin", "\n");
-    block.insertAdjacentHTML("beforeend", "\n");
-  }
+      if (tag === "IMG") {
+        const src = (el.getAttribute("src") ?? "").trim();
+        if (!src) {
+          parts.push("[image]");
+          continue;
+        }
+        const absolute = resolveUrl(baseUrl, src);
+        image_urls.push(absolute);
+        const label = (el.getAttribute("alt") ?? "").trim() || "image";
+        parts.push(`[${label}] ${absolute}`);
+        continue;
+      }
 
-  const text = root.textContent
-    .split(/\r?\n/)
-    .map((line) => cleanText(line))
-    .filter(Boolean)
-    .join("\n");
+      if (tag === "TABLE") {
+        const headers: string[] = [];
+        const rows: string[][] = [];
+        for (const row of el.querySelectorAll("tr")) {
+          const headerCells = row.querySelectorAll("th");
+          const dataCells = row.querySelectorAll("td");
+          const cells = headerCells.length ? headerCells : dataCells;
+          if (!cells.length) continue;
+          const values = cells.map((cell) => cellText(cell, baseUrl));
+          if (headerCells.length && !headers.length && !rows.length) {
+            headers.push(...values);
+          } else {
+            rows.push(values);
+          }
+        }
+        if (headers.length || rows.length) {
+          tables.push({ headers, rows });
+        }
+      }
+
+      const isBlock = BLOCK_TAGS.has(tag);
+      if (isBlock) parts.push("\n");
+
+      if (tag === "A") {
+        const href = (el.getAttribute("href") ?? "").trim();
+        if (href) {
+          const start = parts.length;
+          walk(el);
+          links.push({ text: cleanText(parts.slice(start).join("")), url: resolveUrl(baseUrl, href) });
+        } else {
+          walk(el);
+        }
+      } else {
+        walk(el);
+      }
+
+      if (isBlock) parts.push("\n");
+    }
+  };
+
+  walk(root);
+
+  const text = normalizeLines(parts.join(""));
   return { text, image_urls, links, tables };
 }
 
 export function cleanText(value: string | null | undefined): string {
-  return decodeHtml(value ?? "").replace(/\s+/g, " ").trim();
+  if (!value) return "";
+  return decodeHtml(value).replace(/\s+/g, " ").trim();
 }
 
 export function resolveUrl(baseUrl: string, href: string): string {
+  if (!baseUrl) return href;
   try {
     return new URL(href, baseUrl).toString();
   } catch {
@@ -90,6 +157,7 @@ export function resolveUrl(baseUrl: string, href: string): string {
 }
 
 function decodeHtml(value: string): string {
+  if (!value.includes("&")) return value;
   return value
     .replace(/&nbsp;/g, " ")
     .replace(/&amp;/g, "&")

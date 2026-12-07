@@ -1,4 +1,5 @@
 import type { ForumCheckResult, ForumDiscussion, ForumSearchHit } from "./models.js";
+import { mapLimit } from "./concurrency.js";
 import { filterDiscussionToPost } from "./forum.js";
 import { searchForumContent, type ForumSearchOptions, type ForumSearchSource } from "./moodle-forum-search-core.js";
 export { searchForumContent, normalizeQuery, matchScore, snippetForText } from "./moodle-forum-search-core.js";
@@ -31,25 +32,23 @@ export async function checkForumDiscussions(
   limit = 20,
 ): Promise<ForumCheckResult[]> {
   const refs = (await source.getForumDiscussionRefs(forumCmid)).slice(0, limit);
-  const results: ForumCheckResult[] = [];
-  for (const ref of refs) {
+  return mapLimit(refs, 6, async (ref): Promise<ForumCheckResult> => {
     try {
-      const discussion = await source.getForumDiscussion(ref.id);
-      results.push({
+      const discussion = await source.getForumDiscussion(ref.id, { group: false, forumId: forumCmid });
+      return {
         discussion_id: ref.id,
         subject: ref.subject,
         ok: true,
         posts: discussion.posts.length,
         images: discussion.posts.reduce((count, post) => count + post.image_urls.length, 0),
-      });
+      };
     } catch (error) {
-      results.push({
+      return {
         discussion_id: ref.id,
         subject: ref.subject,
         ok: false,
         error: error instanceof Error ? error.message : String(error),
-      });
+      };
     }
-  }
-  return results;
+  });
 }

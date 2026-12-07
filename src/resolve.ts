@@ -10,18 +10,56 @@ export class ReferenceError extends Error {
   }
 }
 
-export const normalize = (value: string): string => value.normalize("NFKC").toLocaleLowerCase().trim().replace(/\s+/gu, " ");
+const NON_ASCII = /[^\x00-\x7f]/;
+export const normalize = (value: string): string =>
+  (NON_ASCII.test(value) ? value.normalize("NFKC").toLocaleLowerCase() : value.toLowerCase()).trim().replace(/\s+/gu, " ");
 // The words alone, so "Week 9 - Mini Test" is exactly what someone typing "week 9 mini test" meant.
 const words = (value: string): string => normalize(value).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-export const tokensMatch = (text: string, query: string): boolean => normalize(query).split(" ").every(token => tokenMatches(normalize(text), token));
+const wordsFromNormalized = (normalized: string): string => normalized.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
-function tokenMatches(text: string, token: string): boolean {
-  if (/^\d+$/u.test(token)) return (text.match(/\b\d+\b/gu) ?? []).some(n => Number(n) === Number(token));
-  if (text.includes(token)) return true;
-  // Shorthand people type for numbered items: "a2" for "Assignment 2", "w7" for "Week 7".
-  const short = /^(\p{L}+)(\d+)$/u.exec(token);
-  return short !== null && new RegExp(`(?:^|[^\\p{L}])${short[1]}\\p{L}*[\\s:.#-]*0*${Number(short[2])}(?!\\d)`, "u").test(text);
+interface CompiledToken {
+  raw: string;
+  numeric: number | null;
+  shorthand?: RegExp;
 }
+
+const compiledTokenCache = new Map<string, CompiledToken[]>();
+
+function compileQuery(query: string): CompiledToken[] {
+  const cached = compiledTokenCache.get(query);
+  if (cached) return cached;
+  const normalized = normalize(query);
+  const tokens: CompiledToken[] = normalized.split(" ").map((token) => {
+    if (/^\d+$/u.test(token)) return { raw: token, numeric: Number(token) };
+    // Shorthand people type for numbered items: "a2" for "Assignment 2", "w7" for "Week 7".
+    const short = /^(\p{L}+)(\d+)$/u.exec(token);
+    return {
+      raw: token,
+      numeric: null,
+      ...(short ? { shorthand: new RegExp(`(?:^|[^\\p{L}])${short[1]}\\p{L}*[\\s:.#-]*0*${Number(short[2])}(?!\\d)`, "u") } : {}),
+    };
+  });
+  if (compiledTokenCache.size >= 64) compiledTokenCache.clear();
+  compiledTokenCache.set(query, tokens);
+  return tokens;
+}
+
+function compiledTokensMatchNormalized(normalizedText: string, tokens: readonly CompiledToken[]): boolean {
+  let numbers: number[] | undefined;
+  for (const token of tokens) {
+    if (token.numeric !== null) {
+      numbers ??= (normalizedText.match(/\b\d+\b/gu) ?? []).map(Number);
+      if (!numbers.includes(token.numeric)) return false;
+      continue;
+    }
+    if (normalizedText.includes(token.raw)) continue;
+    if (token.shorthand && token.shorthand.test(normalizedText)) continue;
+    return false;
+  }
+  return true;
+}
+
+export const tokensMatch = (text: string, query: string): boolean => compiledTokensMatchNormalized(normalize(text), compileQuery(query));
 
 const named = (course: Course, raw: string): boolean => [course.shortname, course.fullname].some(name => normalize(name) === raw);
 
@@ -86,16 +124,25 @@ export interface SearchMatch extends Candidate { unit_id: number; unit_code: str
 export function searchSections(course: Course, sections: readonly Section[], query: string): SearchMatch[] {
   const rows: SearchMatch[] = [];
   const labels = sectionLabels(sections);
+  const compiled = compileQuery(query);
+  const queryWords = words(query);
+  const unitCode = course.shortname || course.fullname;
   for (const s of sections) {
     const label = labels.get(s.id) ?? s.name;
-    const context = { unit_id: course.id, unit_code: course.shortname || course.fullname, section_id: s.id, section: label };
+    const normLabel = normalize(label);
+    const normSectionName = label === s.name ? normLabel : normalize(s.name);
+    const context = { unit_id: course.id, unit_code: unitCode, section_id: s.id, section: label };
     // A section matches on its own name; its items also match on the parent in the label,
     // so "week 5 slides" finds slides in a nested "Week 5 › Own-time".
-    if (tokensMatch(s.name, query)) rows.push({ ...context, id: s.id, name: s.name, type: "section", score: words(s.name) === words(query) ? 100 : 70 });
+    if (compiledTokensMatchNormalized(normSectionName, compiled)) {
+      rows.push({ ...context, id: s.id, name: s.name, type: "section", score: wordsFromNormalized(normSectionName) === queryWords ? 100 : 70 });
+    }
     for (const a of s.activities) {
-      if (!tokensMatch(`${a.name} ${label}`, query)) continue;
-      const chrome = ["label", "cms"].includes(a.modname);
-      const score = chrome ? 1 : words(a.name) === words(query) ? 100 : tokensMatch(a.name, query) ? 80 : 60;
+      const normActivityName = normalize(a.name);
+      const combined = normLabel ? `${normActivityName} ${normLabel}` : normActivityName;
+      if (!compiledTokensMatchNormalized(combined, compiled)) continue;
+      const chrome = a.modname === "label" || a.modname === "cms";
+      const score = chrome ? 1 : wordsFromNormalized(normActivityName) === queryWords ? 100 : compiledTokensMatchNormalized(normActivityName, compiled) ? 80 : 60;
       rows.push({ ...context, id: a.id, name: a.name, type: a.modname, score, activity: a });
     }
   }
