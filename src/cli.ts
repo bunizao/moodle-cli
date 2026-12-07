@@ -1,17 +1,9 @@
-import { calendarIcs } from "./moodle-calendar-core.js";
-import { activitySchema } from "./intent-contract.js";
 import { activityRow, itemRow, postRow, stripEmpty } from "./results.js";
-import { doctor, ownedJobs } from "./doctor.js";
-import { COVERAGE_FAILURES, coverageReport } from "./coverage.js";
-import { createProgressReporter } from "./mcp/deployment/progress.js";
 import { mkdir, readFile, rm, readdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { DefaultRenewalIntegration } from "./mcp/renewal/index.js";
 import { CACHE_DIR_NAME, CONFIG_DIR_NAME, ENV_MOODLE_BASE_URL, ENV_MOODLE_URL, MOODLE_SESSION_COOKIE_PREFIX } from "./constants.js";
-import { runtimeSupportsCookies } from "./mcp/self-command.js";
-import { createMoodleGateway } from "./mcp/gateway.js";
-import { createIntentService, type IntentService } from "./intents.js";
-import { humanDescription, type ToolName } from "./intent-contract.js";
+import type { IntentService } from "./intents.js";
+import { humanDescription, type ToolName } from "./intent-meta.js";
 import { ReferenceError, normalize, resolveSection, splitUnitPhrase, withChildSections, type Candidate } from "./resolve.js";
 import { renderScreen, tryLines } from "./screens.js";
 import type { Writable } from "node:stream";
@@ -46,67 +38,37 @@ import {
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createMoodleClient, type MoodleClient } from "./client.js";
-import { refreshLatestVersion, runUpdate, updateNotice, updateOffer, type UpdateOffer } from "./update-check.js";
+import type { MoodleClient } from "./client.js";
+import type { UpdateOffer } from "./update-check.js";
 import { isNewerVersion } from "./update-core.js";
-import { correctBaseUrl, loadConfig, saveBaseUrl } from "./config.js";
-import { oktaConsent, oktaConsentSummary, saveOktaConsent } from "./okta.js";
-import { discoverSite } from "./site-discovery.js";
-import { AuthError, CliError, ConfigError, MoodleAPIError, UsageError, asNetworkError } from "./errors.js";
+import { AuthError, CliError, ConfigError, UsageError, asNetworkError } from "./errors.js";
 import {
-  formatActivityDetail,
-  formatActivityList,
   formatAlerts,
   formatAuthStatus,
   formatCoverageCheck,
   formatCoverageCli,
   formatCoverageSite,
   formatCoverageSummary,
-  formatCourseSections,
-  formatCourses,
-  formatAttemptFinish,
-  formatAttemptPage,
-  formatAttemptSummary,
   formatDownloadResult,
   formatSyncResult,
   formatForumDiscussion,
   formatSubmissionReceipt,
   formatForumDiscussionRefs,
   formatForumActivities,
-  formatForumSearchHits,
-  formatGrades,
   formatKeepaliveResult,
-  formatTodo,
   formatUser,
+  formatAttemptFinish,
+  formatAttemptPage,
+  formatAttemptSummary,
 } from "./formatters.js";
-import { downloadMoodleFiles } from "./download.js";
-import { fetchMediaCaptions } from "./media-captions.js";
 import type { EmbeddedMedia } from "./models.js";
-import { chooseDownloadSource } from "./download-source.js";
-import { syncUnits, type SyncResult } from "./sync.js";
-import { submissionReceiptOf, type SubmissionReceipt } from "./moodle-assign-core.js";
+import type { SyncResult } from "./sync.js";
+import type { SubmissionReceipt } from "./moodle-assign-core.js";
 import type { AttemptPage, QuizStartPlan } from "./moodle-quiz-core.js";
-import { readSubmissionFiles, resolveSubmissionPath } from "./submit.js";
-import { formatSkillSummary, installSkill, writeGeneratedSkill } from "./skills.js";
-import {
-  getAuthStatus,
-  installKeepalive,
-  keepAliveOnce,
-  keepaliveStatus,
-  uninstallKeepalive,
-} from "./keepalive.js";
-import { authenticateWithPastedCookie, defaultBrowserCookieProvider, getAuthenticatedSession, getAuthenticatedSessionWithBrowserFallback, invalidateCachedSession } from "./auth.js";
-import { browserCookieStores, cookieStoresBlocked } from "./cookie-stores.js";
-import { signInInteractively } from "./onboarding.js";
-import { readSecretLine } from "./secret-input.js";
 import { configureTerminalTables } from "./terminal-table.js";
 import { MOODLE_TAGLINE, MOODLE_WORDMARK, showWordmark } from "./wordmark.js";
 import { VERSION } from "./version.js";
-import { filterDiscussionToPost, parseDiscussionReference, parseForumReference } from "./forum.js";
-import { looksLikeUrl, resolveTopLevelUrl } from "./url-resolver.js";
-import { createMcpCommandService, type McpCommandOutput, type McpCommandService } from "./mcp/cli.js";
-import { describeProgram } from "./command-contract.js";
-import { ONBOARDING_COPY } from "./mcp/deployment/onboarding.js";
+import type { McpCommandOutput, McpCommandService } from "./mcp/cli.js";
 import { isSiteUrl } from "./site-root.js";
 
 interface CliIO {
@@ -121,15 +83,15 @@ interface CliIO {
   mcpService?: McpCommandService;
   /** Set by runCli: the newer release a screen may show, and whether one did. */
   update?: UpdateOffer;
-  /** Set by buildProgram: ends the loading spinner before anything else is written. */
-  indicator?: { settle: () => void };
+  /** Set by buildProgram: ends the loading spinner and flushes pending disk cache writes. */
+  indicator?: { settle: () => void; flush?: () => Promise<void> };
 }
 
 interface Runtime {
   client: MoodleClient | null;
   /** A spinner owns stderr while this is set, so the request indicator stays quiet. */
   busy: boolean;
-  getClient: () => Promise<MoodleClient>;
+  getClient: (override?: { noCache?: boolean }) => Promise<MoodleClient>;
   baseUrl: () => Promise<string>;
   // hints: false for a receipt, where the generic "Try" commands are noise.
   output: (data: unknown, formatter: () => string, options: OutputCommandOptions, hints?: boolean) => Promise<void>;
@@ -178,6 +140,7 @@ export function buildProgram(io: CliIO = {}): Command {
     resolveFormat(actionCommand.optsWithGlobals(), Boolean(stdout && "isTTY" in stdout && stdout.isTTY));
   });
   program.option("--no-cache", "Bypass session cache reads and writes.");
+  program.option("--fresh", "Bypass cached course list and site metadata.");
   program.argument("[target...]", "Unit name, section, item phrase, or Moodle URL");
   program.option("--pretty", "Indent JSON output.");
   program.option("--limit <number>", "Maximum returned rows.", parsePositiveInt);
@@ -218,7 +181,30 @@ export function buildProgram(io: CliIO = {}): Command {
     spinner?.clear();
     spinner = undefined;
   };
-  if (io.indicator) io.indicator.settle = settle;
+  if (io.indicator) {
+    io.indicator.settle = settle;
+    io.indicator.flush = () => runtime.client?.flushReadCache() ?? Promise.resolve();
+  }
+  const isSpinnerTty = () => Boolean("isTTY" in stderr && stderr.isTTY) && !program.opts().json && !program.opts().verbose && !io.rootArgs?.includes("--json") && !runtime.busy;
+  const beginLoading = (): boolean => {
+    const tty = isSpinnerTty();
+    if (tty && inflight++ === 0) {
+      clearTimeout(hideTimer);
+      hideTimer = undefined;
+      if (!spinner && !showTimer) {
+        showTimer = setTimeout(() => {
+          showTimer = undefined;
+          if (inflight === 0 || runtime.busy) return;
+          spinner = createUi({ input: io.stdin ?? process.stdin, output: stderr as Writable, interactive: true }).spinner();
+          spinner.start("Loading Moodle");
+        }, 120);
+      }
+    }
+    return tty;
+  };
+  const endLoading = (tty: boolean) => {
+    if (tty && --inflight === 0 && spinner) hideTimer = setTimeout(settle, 250);
+  };
   let busy = false;
   const runtime: Runtime = {
     client: null,
@@ -227,68 +213,70 @@ export function buildProgram(io: CliIO = {}): Command {
     set busy(value: boolean) { if (value) settle(); busy = value; },
     screen,
     count,
-    baseUrl: async () => (await loadConfig(configOptions())).baseUrl,
-    getClient: async () => {
-      if (!runtime.client) {
-        let baseUrl = await runtime.baseUrl();
-        const connect = () => createMoodleClient(baseUrl, {
-          env: io.env,
-          fetchImpl: async (input, init) => {
-            const started = Date.now();
-            const tty = Boolean("isTTY" in stderr && stderr.isTTY) && !program.opts().json && !program.opts().verbose && !io.rootArgs?.includes("--json") && !runtime.busy;
-            if (tty && inflight++ === 0) {
-              clearTimeout(hideTimer);
-              hideTimer = undefined;
-              if (!spinner && !showTimer) {
-                showTimer = setTimeout(() => {
-                  showTimer = undefined;
-                  if (inflight === 0 || runtime.busy) return;
-                  spinner = createUi({ input: io.stdin ?? process.stdin, output: stderr as Writable, interactive: true }).spinner();
-                  spinner.start("Loading Moodle");
-                }, 300);
-              }
-            }
-            try { return await (io.fetchImpl ?? fetch)(input, init); }
-            finally {
-              if (tty && --inflight === 0 && spinner) hideTimer = setTimeout(settle, 250);
-              if (program.opts().verbose) {
-                const url = new URL(input instanceof Request ? input.url : String(input));
-                const methods = url.pathname.endsWith("/lib/ajax/service.php") ? url.searchParams.get("info") ?? "" : "";
-                stderr.write(`${init?.method ?? "GET"} ${url.pathname}${methods ? ` (${methods})` : ""} ${Date.now() - started}ms\n`);
-              }
-            }
-          },
-          homeDir: io.homeDir,
-          noCache: Boolean(program.opts().cache === false),
-        });
+    baseUrl: async () => (await (await import("./config.js")).loadConfig(configOptions())).baseUrl,
+    getClient: async (override?: { noCache?: boolean }) => {
+      if (!runtime.client || override?.noCache) {
+        const loadingAuth = beginLoading();
+        let baseUrl: string;
         try {
-          runtime.client = await connect();
-        } catch (error) {
-          // A saved address that is not the install root fails here first; the site says
-          // where it really lives, so fix the address before asking anyone to sign in.
-          const correction = await correctBaseUrl(baseUrl, configOptions());
-          if (correction?.kind === "absent") {
-            // A firewall page can look like "not Moodle", so a person still gets the sign-in
-            // attempt; an agent gets the likelier cause instead of an auth error it cannot fix.
-            const hint = "Run `moodle auth site <address of any Moodle page>`, or check that the site is up.";
-            if (!human()) throw new ConfigError(`No Moodle answered at ${correction.from}.`, hint);
-            stderr.write(`No Moodle answered at ${correction.from}. ${hint}\n`);
-          } else if (correction?.envVar) {
-            throw new ConfigError(`${correction.envVar} points to ${correction.from}, but Moodle lives at ${correction.to}.`, `Set ${correction.envVar}=${correction.to}`);
-          } else if (correction) {
-            stderr.write(`Moodle lives at ${correction.to}; updated ${correction.savedTo}.\n`);
-            baseUrl = correction.to;
-            try {
-              runtime.client = await connect();
-              return runtime.client;
-            } catch (retryError) {
-              error = retryError;
+          baseUrl = await runtime.baseUrl();
+          const { createMoodleClient } = await import("./client.js");
+          const noCache = override?.noCache ?? Boolean(program.opts().cache === false);
+          const connect = () => createMoodleClient(baseUrl, {
+            env: io.env,
+            fetchImpl: async (input, init) => {
+              const started = Date.now();
+              const tty = beginLoading();
+              try { return await (io.fetchImpl ?? fetch)(input, init); }
+              finally {
+                endLoading(tty);
+                if (program.opts().verbose) {
+                  const url = new URL(input instanceof Request ? input.url : String(input));
+                  const methods = url.pathname.endsWith("/lib/ajax/service.php") ? url.searchParams.get("info") ?? "" : "";
+                  stderr.write(`${init?.method ?? "GET"} ${url.pathname}${methods ? ` (${methods})` : ""} ${Date.now() - started}ms\n`);
+                }
+              }
+            },
+            homeDir: io.homeDir,
+            enableReadCache: !io.fetchImpl || io.homeDir !== undefined,
+            noCache,
+            fresh: Boolean(program.opts().fresh),
+          });
+          try {
+            runtime.client = await connect();
+          } catch (error) {
+            // A saved address that is not the install root fails here first; the site says
+            // where it really lives, so fix the address before asking anyone to sign in.
+            const { correctBaseUrl } = await import("./config.js");
+            const correction = await correctBaseUrl(baseUrl, configOptions());
+            if (correction?.kind === "absent") {
+              // A firewall page can look like "not Moodle", so a person still gets the sign-in
+              // attempt; an agent gets the likelier cause instead of an auth error it cannot fix.
+              const hint = "Run `moodle auth site <address of any Moodle page>`, or check that the site is up.";
+              if (!human()) throw new ConfigError(`No Moodle answered at ${correction.from}.`, hint);
+              settle();
+              stderr.write(`No Moodle answered at ${correction.from}. ${hint}\n`);
+            } else if (correction?.envVar) {
+              throw new ConfigError(`${correction.envVar} points to ${correction.from}, but Moodle lives at ${correction.to}.`, `Set ${correction.envVar}=${correction.to}`);
+            } else if (correction) {
+              settle();
+              stderr.write(`Moodle lives at ${correction.to}; updated ${correction.savedTo}.\n`);
+              baseUrl = correction.to;
+              try {
+                runtime.client = await connect();
+                return runtime.client;
+              } catch (retryError) {
+                error = retryError;
+              }
             }
+            // A person with no session is walked through the browser sign-in once; an agent gets the auth error.
+            if (!(error instanceof AuthError) || !human()) throw error;
+            settle();
+            await signIn(baseUrl);
+            runtime.client = await connect();
           }
-          // A person with no session is walked through the browser sign-in once; an agent gets the auth error.
-          if (!(error instanceof AuthError) || !human()) throw error;
-          await signIn(baseUrl);
-          runtime.client = await connect();
+        } finally {
+          endLoading(loadingAuth);
         }
       }
       return runtime.client;
@@ -301,35 +289,51 @@ export function buildProgram(io: CliIO = {}): Command {
       const text = format === "table"
         ? `${human}${!hints || human.includes("Try  ") ? "" : `\n\n${tryLines(["moodle due", "moodle courses", "moodle --help"])}`}\n`
         : format === "json"
-          ? `${JSON.stringify(JSON.parse(render(data, { format, fields: parseFields(data, merged.fields) })), null, merged.pretty ? 2 : undefined)}\n`
+          ? render(data, { format, fields: parseFields(data, merged.fields), pretty: Boolean(merged.pretty) })
           : render(data, { format, fields: parseFields(data, merged.fields) });
       if (io.stdout && !merged.output) {
         write(text);
       } else {
         await writeOutput(text, { output: merged.output });
       }
+      if (format === "table" && !merged.output && Boolean("isTTY" in stderr && stderr.isTTY) && (runtime.client?.readCacheHits() ?? 0) > 0) {
+        const useColor = colorEnabled(stderr as { isTTY?: boolean }, io.env) && program.opts().color !== false;
+        const note = "(cached · pass --fresh for live)";
+        stderr.write(useColor ? `\x1b[2m${note}\x1b[0m\n` : `${note}\n`);
+      }
     },
   };
   let mcpService: McpCommandService | undefined = io.mcpService;
-  const getMcpService = (): McpCommandService => {
-    mcpService ??= createMcpCommandService({
-      env: io.env,
-      cwd: io.cwd,
-      homeDir: io.homeDir,
-      stdin: io.stdin,
-      stdout: stdout as NodeJS.WritableStream,
-      stderr: stderr as NodeJS.WritableStream,
-      fetchImpl: io.fetchImpl,
-      // Progress goes to stderr and the summary to stdout, so both streams must want colour.
-      color: () => colorEnabled(stdout as { isTTY?: boolean }, io.env)
-        && colorEnabled(stderr as { isTTY?: boolean }, io.env)
-        && program.opts().color !== false,
-    });
+  const getMcpService = async (): Promise<McpCommandService> => {
+    if (!mcpService) {
+      const { createMcpCommandService } = await import("./mcp/cli.js");
+      mcpService = createMcpCommandService({
+        env: io.env,
+        cwd: io.cwd,
+        homeDir: io.homeDir,
+        stdin: io.stdin,
+        stdout: stdout as NodeJS.WritableStream,
+        stderr: stderr as NodeJS.WritableStream,
+        fetchImpl: io.fetchImpl,
+        // Progress goes to stderr and the summary to stdout, so both streams must want colour.
+        color: () => colorEnabled(stdout as { isTTY?: boolean }, io.env)
+          && colorEnabled(stderr as { isTTY?: boolean }, io.env)
+          && program.opts().color !== false,
+      });
+    }
     return mcpService;
   };
 
+  const makeService = async (client: MoodleClient): Promise<IntentService> => {
+    const [{ createIntentService }, { createMoodleGateway }] = await Promise.all([
+      import("./intents.js"),
+      import("./mcp/gateway.js"),
+    ]);
+    return createIntentService(createMoodleGateway(client));
+  };
+
   const execute = async (name: ToolName, args: Record<string, unknown>, options: OutputCommandOptions = {}, service?: IntentService) => {
-    const runner = service ?? createIntentService(createMoodleGateway(await runtime.getClient()));
+    const runner = service ?? await makeService(await runtime.getClient());
     const result = await runner.run(name, args);
     await runtime.output(result, () => screen(result, options, name), options);
   };
@@ -347,6 +351,17 @@ export function buildProgram(io: CliIO = {}): Command {
 
   // First run on this machine: the wordmark, one note, then whichever sign-in the person picks.
   const signIn = async (baseUrl: string): Promise<void> => {
+    const [
+      { signInInteractively },
+      { browserCookieStores, cookieStoresBlocked },
+      { getAuthenticatedSession, getAuthenticatedSessionWithBrowserFallback },
+      { installKeepalive, keepaliveStatus },
+    ] = await Promise.all([
+      import("./onboarding.js"),
+      import("./cookie-stores.js"),
+      import("./auth.js"),
+      import("./keepalive.js"),
+    ]);
     const ui = createUi({ input: io.stdin ?? process.stdin, output: stderr as Writable, interactive: true });
     const auth = { env: io.env, fetch: io.fetchImpl, homeDir: io.homeDir, captureMobileToken: true };
     runtime.busy = true;
@@ -363,6 +378,7 @@ export function buildProgram(io: CliIO = {}): Command {
         keepaliveInstalled: async () => (await keepaliveStatus(io.homeDir)).installed,
         installKeepalive: () => installKeepalive({ homeDir: io.homeDir }),
       });
+      await (await import("./read-cache.js")).clearFileReadCache(io.homeDir);
     } finally {
       runtime.busy = false;
     }
@@ -381,11 +397,10 @@ export function buildProgram(io: CliIO = {}): Command {
   program.action(async (targets: string[], options: Record<string, unknown>) => {
     const merged = { ...parseRootOutputOptions(io.rootArgs ?? []), ...options };
     if (!targets.length) return execute("home", { days: program.opts().days }, merged);
-    if (targets.length === 1 && looksLikeUrl(targets[0])) return dispatchUrl(runtime, targets[0], merged);
+    if (targets.length === 1 && (await import("./url-resolver.js")).looksLikeUrl(targets[0])) return dispatchUrl(runtime, targets[0], merged);
     if (targets[0] === "unit") throw new UsageError("Unknown command 'unit'.", "Did you mean 'courses'? Run moodle courses.");
     const client = await runtime.getClient();
-    const courses = await client.getCourses();
-    const service = createIntentService(createMoodleGateway(client));
+    const [courses, service] = await Promise.all([client.getCourses(), makeService(client)]);
     const parsed = await choose(async () => splitUnitPhrase(targets.join(" "), courses), async id => ({ course: courses.find(c => c.id === id)!, query: targets.slice(1).join(" ") }));
     // A bare number that is not a unit id or whole unit code is an activity id, as every screen prints them.
     if (!parsed && targets.length === 1 && /^\d+$/u.test(targets[0])) return execute("item", { ref: Number(targets[0]) }, merged, service);
@@ -393,27 +408,45 @@ export function buildProgram(io: CliIO = {}): Command {
       // A bare target is a place to go, not a forum search: an unmatched one is an
       // error with the site's own unit list, not an empty result and exit 0.
       const query = targets.join(" ");
-      if (!(await service.find(query, undefined, undefined, false)).length) {
+      const rows = await service.find(query, undefined, undefined, false);
+      if (!rows.length) {
         throw new ReferenceError("not_found", `No unit or item matches '${query}'. Your units: ${courses.map(c => c.shortname || c.fullname).join(", ")}.`, courses.map(c => ({ id: c.id, name: c.fullname || c.shortname, code: c.shortname || undefined })));
       }
-      return execute("find", { query, limit: program.opts().limit }, merged, service);
+      const limit = Number(program.opts().limit ?? 20);
+      const { intentContracts } = await import("./intent-contract.js");
+      const result = intentContracts.find.output.parse(stripEmpty({
+        results: rows.slice(0, limit).map(({ activity, ...row }) => ({ ...row, files: activity?.file_entries })),
+        total: rows.length,
+      })) as Record<string, unknown>;
+      return runtime.output(result, () => screen(result, merged, "find"), merged);
     }
     const unit = parsed.course.id;
     const query = parsed.query;
     if (["grades", "news", "due"].includes(query)) return execute(query as ToolName, { unit, limit: program.opts().limit }, merged, service);
     if (query === "files") return execute("find", { query: "*", unit, types: ["resource", "folder"], limit: program.opts().limit }, merged, service);
-    if (query === "forums") { const rows = await createMoodleGateway(client).listForums({ courseId: unit }); return runtime.output({ forums: rows.map(f => ({ id: f.id, name: f.name, unit_id: f.course_id })), total: rows.length }, () => formatForumActivities(rows), merged); }
+    if (query === "forums") {
+      const { createMoodleGateway } = await import("./mcp/gateway.js");
+      const rows = await createMoodleGateway(client).listForums({ courseId: unit });
+      return runtime.output({ forums: rows.map(f => ({ id: f.id, name: f.name, unit_id: f.course_id })), total: rows.length }, () => formatForumActivities(rows), merged);
+    }
     if (!query) {
-      let data = await service.run("unit", { unit });
       if (outputFormat(merged, stdout) === "table") {
+        const [unitData, dueData, newsData] = await Promise.all([
+          service.run("unit", { unit }),
+          service.run("due", { unit }),
+          service.run("news", { unit, limit: 1 }),
+        ]);
+        let data = unitData;
         // The label, not the bare name: a nested child's own name ("Own time") repeats.
         const current = (data.unit as { current_section?: { name: string } }).current_section;
         if (current) data = await service.run("unit", { unit, section: current.name }).catch((error: unknown) => {
           if (error instanceof ReferenceError) return data;
           throw error;
         });
-        data = { ...data, ...await service.run("due", { unit }), ...await service.run("news", { unit, limit: 1 }) };
+        data = { ...data, ...dueData, ...newsData };
+        return runtime.output(data, () => screen(data), merged);
       }
+      const data = await service.run("unit", { unit });
       return runtime.output(data, () => screen(data), merged);
     }
     const sections = await service.sections(unit);
@@ -427,6 +460,7 @@ export function buildProgram(io: CliIO = {}): Command {
       if (error.code === "ambiguous") {
         return choose(async () => { throw error; }, async id => {
           const chosen = sections.find(section => section.id === id)!;
+          const [{ createIntentService }, { createMoodleGateway }] = await Promise.all([import("./intents.js"), import("./mcp/gateway.js")]);
           const result = await createIntentService({ ...createMoodleGateway(client), getCourse: async () => ({ course: parsed.course, sections: [chosen] }) }).run("unit", { unit, section: chosen.name });
           await runtime.output(result, () => screen(result), merged);
         });
@@ -462,9 +496,10 @@ export function buildProgram(io: CliIO = {}): Command {
     .option("--check", "Report versions without installing or deploying.")
     .option("--quiet", "Print nothing; refresh the cached version only.")
     .action(async (options: OutputCommandOptions & { check?: boolean; quiet?: boolean }) => {
+      const { refreshLatestVersion, runUpdate } = await import("./update-check.js");
       const updateOptions = { homeDir: io.homeDir, env: io.env, fetchImpl: io.fetchImpl };
       if (options.quiet) { await refreshLatestVersion(updateOptions); return; }
-      const worker = await getMcpService().workerState();
+      const worker = await (await getMcpService()).workerState();
       const palette = theme();
       const workerLine = worker === null ? [] : [`${palette.dim("Worker:")} ${palette.status(worker.behind ? "behind this package" : worker.ready ? "current" : "not ready", { current: "success", "behind this package": "warning", "not ready": "danger" })}`];
       if (options.check) {
@@ -500,9 +535,17 @@ export function buildProgram(io: CliIO = {}): Command {
       const interactive = human();
       // Same rule cli-kit's confirm applies, checked before the plan touches the site or the files.
       if (!program.opts().dryRun && !program.opts().yes && !interactive) throw new UsageError("Mutation requires --yes when stdin is not interactive.", "Run with --dry-run to see the plan first.");
+      const [{ readSubmissionFiles, readSubmissionText, resolveSubmissionPath }, { submissionReceiptOf }] = await Promise.all([
+        import("./submit.js"),
+        import("./moodle-assign-core.js"),
+      ]);
+      const cwd = io.cwd ?? process.cwd();
+      // Fail fast on missing local files or conflicting text flags before touching Keychain/network.
+      await readSubmissionText({ text: options.text, textFile: options.textFile, cwd });
+      if (files.length) await readSubmissionFiles(files, cwd);
       const client = await runtime.getClient();
-      const service = createIntentService(createMoodleGateway(client));
-      const args = { ...(options.text !== undefined ? { text: options.text } : {}), ...(options.textFile ? { text_file: resolveSubmissionPath(options.textFile, io.cwd ?? process.cwd()) } : {}), files: files.map(file => resolveSubmissionPath(file, io.cwd ?? process.cwd())), final: Boolean(options.final), replace: Boolean(options.replace), accept_statement: Boolean(options.acceptStatement) };
+      const service = await makeService(client);
+      const args = { ...(options.text !== undefined ? { text: options.text } : {}), ...(options.textFile ? { text_file: resolveSubmissionPath(options.textFile, cwd) } : {}), files: files.map(file => resolveSubmissionPath(file, cwd)), final: Boolean(options.final), replace: Boolean(options.replace), accept_statement: Boolean(options.acceptStatement) };
       // The plan reads the files and every Moodle page the upload needs, so most refusals happen before any prompt.
       const plan = await choose(() => service.run("submit", { ref, ...args, dry_run: true }), id => service.run("submit", { ref: id, ...args, dry_run: true }));
       const planned = submissionReceiptOf(plan.submission);
@@ -514,6 +557,7 @@ export function buildProgram(io: CliIO = {}): Command {
       spin?.start("Preparing the upload");
       let result: Record<string, unknown>;
       try {
+        const [{ createIntentService }, { createMoodleGateway }] = await Promise.all([import("./intents.js"), import("./mcp/gateway.js")]);
         const live = createIntentService(createMoodleGateway(client, { onSubmitProgress: message => spin?.message(message) }));
         result = await live.run("submit", { ref: planned.id, ...args, dry_run: false });
         const receipt = submissionReceiptOf(result.submission);
@@ -530,7 +574,7 @@ export function buildProgram(io: CliIO = {}): Command {
   addOutputOptions(submission.command("show").argument("<ref>", "Assignment id, URL or UNIT TASK phrase"))
     .action(async (ref: string, options: OutputCommandOptions) => {
       const client = await runtime.getClient();
-      const service = createIntentService(createMoodleGateway(client));
+      const service = await makeService(client);
       const result = await choose(() => service.run("item", { ref }), id => service.run("item", { ref: id }));
       const item = result.item as Record<string, unknown>;
       if (item.type !== "assign") throw new UsageError("Choose an assignment to read its submission.");
@@ -540,7 +584,7 @@ export function buildProgram(io: CliIO = {}): Command {
     .action(async (ref: string, options: OutputCommandOptions) => {
       if (!program.opts().dryRun && !program.opts().yes && !human()) throw new UsageError("Mutation requires --yes when stdin is not interactive.", "Run with --dry-run to see the plan first.");
       const client = await runtime.getClient();
-      const service = createIntentService(createMoodleGateway(client));
+      const service = await makeService(client);
       const result = await choose(() => service.run("item", { ref }), id => service.run("item", { ref: id }));
       const item = result.item as Record<string, unknown>;
       if (item.type !== "assign") throw new UsageError("Choose an assignment to remove its submission.");
@@ -578,7 +622,7 @@ export function buildProgram(io: CliIO = {}): Command {
     .option("--password <password>", "Quiz access password for scripts; at a terminal you are asked for it instead.")
     .action(async (ref: string, options: OutputCommandOptions & { password?: string }) => {
       const client = await runtime.getClient();
-      const service = createIntentService(createMoodleGateway(client));
+      const service = await makeService(client);
       const id = await choose(() => service.resolveItem(ref), id => Promise.resolve(id));
       // Read the quiz first: the consent has to name the time limit and the attempt it uses,
       // because the start below clicks through Moodle's own pre-flight confirmation.
@@ -590,6 +634,7 @@ export function buildProgram(io: CliIO = {}): Command {
         if (options.password) return options.password;
         const input = io.stdin ?? process.stdin;
         if (!human() || !input.isTTY) return null;
+        const { readSecretLine } = await import("./secret-input.js");
         return readSecretLine(input, stderr as NodeJS.WritableStream, "Quiz password (not echoed): ");
       };
       const page = await client.startQuizAttempt(id, { password });
@@ -598,8 +643,8 @@ export function buildProgram(io: CliIO = {}): Command {
   addOutputOptions(quiz.command("show").description("Show one page of an attempt in progress: questions, options and saved answers.").argument("<attempt>", "Attempt id").argument("<quiz>", "Quiz id"))
     .option("--page <n>", "Page number, starting at 1.", parsePositiveInt)
     .action(async (attempt: string, quizId: string, options: OutputCommandOptions & { page?: number }) => {
-      const client = await runtime.getClient();
       const ids = [parsePositiveInt(attempt), parsePositiveInt(quizId)] as const;
+      const client = await runtime.getClient();
       let page = await client.getQuizAttemptPage(...ids);
       const wanted = options.page === undefined ? page.page : options.page - 1;
       if (wanted !== page.page) {
@@ -634,8 +679,8 @@ export function buildProgram(io: CliIO = {}): Command {
     });
   addOutputOptions(mutating(quiz.command("finish").description("Submit the attempt for grading. Moodle does not allow undoing this.").argument("<attempt>", "Attempt id").argument("<quiz>", "Quiz id")))
     .action(async (attempt: string, quizId: string, options: OutputCommandOptions) => {
-      const client = await runtime.getClient();
       const ids = [parsePositiveInt(attempt), parsePositiveInt(quizId)] as const;
+      const client = await runtime.getClient();
       const summary = await client.getQuizAttemptSummary(...ids);
       if (program.opts().dryRun) return runtime.output({ planned: "finish", summary }, () => formatAttemptSummary(summary), options);
       const palette = theme();
@@ -649,7 +694,7 @@ export function buildProgram(io: CliIO = {}): Command {
     .option("--undo", "Mark the activity incomplete.")
     .action(async (ref: string, options: OutputCommandOptions & { undo?: boolean }) => {
       const client = await runtime.getClient();
-      const id = await createIntentService(createMoodleGateway(client)).resolveItem(ref);
+      const id = await (await makeService(client)).resolveItem(ref);
       if (!await confirm({ summary: `Mark activity ${id} ${options.undo ? "incomplete" : "complete"}?` }, { yes: Boolean(program.opts().yes), dryRun: Boolean(program.opts().dryRun), interactive: human() })) {
         if (program.opts().dryRun) await runtime.output({ completion: { id, completed: !options.undo }, dry_run: true }, () => `Would mark ${id} ${options.undo ? "incomplete" : "complete"}.`, options);
         return;
@@ -660,12 +705,13 @@ export function buildProgram(io: CliIO = {}): Command {
   addOutputOptions(program.command("open").description("Open a unit or activity reference in the browser.").argument("<ref>", "Unit or activity id, URL, or UNIT TASK phrase"))
     .action(async (ref: string, options: OutputCommandOptions) => {
       const client = await runtime.getClient();
+      const { looksLikeUrl, resolveTopLevelUrl } = await import("./url-resolver.js");
       let url: string;
       if (looksLikeUrl(ref)) { await resolveTopLevelUrl(client.baseUrl, ref); url = ref; }
       else {
         const parsed = splitUnitPhrase(ref, await client.getCourses());
         if (parsed && !parsed.query) url = `${client.baseUrl}/course/view.php?id=${parsed.course.id}`;
-        else { const id = await createIntentService(createMoodleGateway(client)).resolveItem(ref); const item = await client.getActivity(id); url = item.url; }
+        else { const id = await (await makeService(client)).resolveItem(ref); const item = await client.getActivity(id); url = item.url; }
       }
       if (!url || !/^https?:/u.test(url)) throw new UsageError("This item has no browser URL.");
       const opened = !program.opts().dryRun && await openInBrowser(url);
@@ -764,7 +810,10 @@ export function buildProgram(io: CliIO = {}): Command {
       const merged = { ...program.opts(), ...options };
       if (merged.json || merged.yaml || merged.fields) throw new UsageError("Use --ics separately from structured output options.");
       const client = await runtime.getClient();
-      const events = await client.getCalendar(count("days", options.days), options.unit ? await client.resolveCourseReference(options.unit) : undefined);
+      const [events, { calendarIcs }] = await Promise.all([
+        client.getCalendar(count("days", options.days), options.unit ? await client.resolveCourseReference(options.unit) : undefined),
+        import("./moodle-calendar-core.js"),
+      ]);
       const content = calendarIcs(events, client.baseUrl);
       if (io.stdout && !merged.output) write(content);
       else await writeOutput(content, { output: merged.output });
@@ -786,7 +835,10 @@ export function buildProgram(io: CliIO = {}): Command {
     .action(async (unit: string, options: OutputCommandOptions & { section?: string; limit: number; includeLabels?: boolean }) => {
       const client = await runtime.getClient();
       const courseId = await client.resolveCourseReference(unit);
-      const sections = await client.getCourseContents(courseId);
+      const [sections, { activitySchema }] = await Promise.all([
+        client.getCourseContents(courseId),
+        import("./intent-contract.js"),
+      ]);
       const chosen = options.section ? withChildSections(resolveSection(options.section, sections).section, sections) : sections;
       const rows = chosen.flatMap(section => section.activities.filter(a => options.includeLabels || a.modname !== "label").map(a => activitySchema.parse(stripEmpty(activityRow(a, section)))));
       const result = stripEmpty({ activities: rows.slice(0, count("limit", options.limit)), total: rows.length }) as Record<string, unknown>;
@@ -799,13 +851,17 @@ export function buildProgram(io: CliIO = {}): Command {
   );
   addOutputOptions(activities.command("captions").description("Export timestamped captions from an inline video label.").argument("<id>", "Label course-module ID").argument("[media]", "Media ID or 1-based position when the label has multiple videos").requiredOption("--to <file>", "Text file to create."))
     .action(async (id: string, mediaRef: string | undefined, options: OutputCommandOptions & { to: string }) => {
-      const client = await runtime.getClient();
       const activityId = parsePositiveInt(id);
+      const client = await runtime.getClient();
       const activity = await client.getActivity(activityId);
       if (activity.type !== "label") throw new UsageError("Captions are available through this command for inline video labels.");
       const media = (activity as { media?: EmbeddedMedia[] }).media ?? [];
       const selected = mediaRef ? media.find(item => item.id === mediaRef) ?? media[Number(mediaRef) - 1] : media.length === 1 ? media[0] : undefined;
       if (!selected) throw new UsageError(media.length ? "Choose a media ID or 1-based position from activities show." : "This label has no embedded video.");
+      const [{ fetchMediaCaptions }, { defaultBrowserCookieProvider }] = await Promise.all([
+        import("./media-captions.js"),
+        import("./auth.js"),
+      ]);
       const captions = await fetchMediaCaptions(selected, client.baseUrl, url => client.requestAbsolute(url), url => defaultBrowserCookieProvider(url), io.fetchImpl ?? fetch);
       const target = path.resolve(options.to);
       await mkdir(path.dirname(target), { recursive: true });
@@ -825,8 +881,20 @@ export function buildProgram(io: CliIO = {}): Command {
       .option("--force", "Atomically replace existing files."),
   ).action(async (ref: string[], options: OutputCommandOptions & { to?: string; dest?: string; force?: boolean }) => {
     const cwd = io.cwd ?? process.cwd();
+    // Fail fast on mutually exclusive flags or existing --dest before auth/network.
+    if (options.dest && options.to) {
+      throw new UsageError("Pass either --dest FILE or --to DIR, not both.");
+    }
+    const [{ downloadMoodleFiles, ensureDestinationAvailable }, { chooseDownloadSource }] = await Promise.all([
+      import("./download.js"),
+      import("./download-source.js"),
+    ]);
+    const destination = options.dest ? path.resolve(cwd, options.dest) : undefined;
+    if (destination && !options.force) {
+      await ensureDestinationAvailable(destination);
+    }
     const client = await runtime.getClient();
-    const service = createIntentService(createMoodleGateway(client));
+    const service = await makeService(client);
     const ui = human() ? createUi({ input: io.stdin ?? process.stdin, output: stderr as Writable, interactive: true }) : undefined;
     const source = await chooseDownloadSource(client, service, ref.join(" "), ui);
     // Ctrl+C mid-file must remove the partial temp file, so the first one aborts cleanly
@@ -842,7 +910,7 @@ export function buildProgram(io: CliIO = {}): Command {
     try {
       const result = await downloadMoodleFiles(client, {
         source,
-        destination: options.dest ? path.resolve(cwd, options.dest) : undefined,
+        destination,
         directory: options.to ? path.resolve(cwd, options.to) : undefined,
         force: options.force,
         dryRun: Boolean(program.opts().dryRun),
@@ -867,7 +935,7 @@ export function buildProgram(io: CliIO = {}): Command {
       .option("--to <directory>", "Folder holding one subfolder per unit; defaults to the current directory."),
   ).action(async (unit: string | undefined, options: OutputCommandOptions & { to?: string }) => {
     const cwd = io.cwd ?? process.cwd();
-    const client = await runtime.getClient();
+    const [client, { syncUnits }] = await Promise.all([runtime.getClient(), import("./sync.js")]);
     let selected = await client.getCourses();
     if (unit) {
       const id = await client.resolveCourseReference(unit);
@@ -911,16 +979,23 @@ export function buildProgram(io: CliIO = {}): Command {
     .option("--post <id>", "Show a specific post ID.", parsePositiveInt)
     .option("--body", "Show full post body.")
     .action(async (discussion: string, options: OutputCommandOptions & { post?: number; body?: boolean; limit?: number; offset?: number }) => {
+      const { filterDiscussionToPost, parseDiscussionReference } = await import("./forum.js");
       const parsed = parseDiscussionReference(discussion);
       const postId = options.post ?? parsed.postId;
+      if (!postId) {
+        return execute("thread", { discussion_id: parsed.discussionId, limit: count("limit", options.limit), offset: options.offset }, options);
+      }
       const thread = filterDiscussionToPost(await (await runtime.getClient()).getForumDiscussion(parsed.discussionId), postId);
-      if (postId) await runtime.output(stripEmpty({ thread: { id: thread.id, name: thread.subject, unit_id: thread.course_id, forum_id: thread.forum_id, url: thread.url, posts: thread.posts.map(p => postRow(p, thread.subject)), posts_total: thread.posts.length, offset: 0 } }), () => formatForumDiscussion(thread, { showBody: options.body }), options);
-      else await execute("thread", { discussion_id: parsed.discussionId, limit: count("limit", options.limit), offset: options.offset }, options);
+      await runtime.output(stripEmpty({ thread: { id: thread.id, name: thread.subject, unit_id: thread.course_id, forum_id: thread.forum_id, url: thread.url, posts: thread.posts.map(p => postRow(p, thread.subject)), posts_total: thread.posts.length, offset: 0 } }), () => formatForumDiscussion(thread, { showBody: options.body }), options);
     });
 
   addOutputOptions(mutating(threads.command("reply").description("Reply to a forum post.").argument("<post>", "Post id or discussion URL with a #p anchor").argument("<text>", "Reply text")))
     .option("--attach <path>", "Attach a local file; repeat for several files.", (value: string, previous: string[]) => [...previous, value], [] as string[])
     .action(async (post: string, text: string, options: OutputCommandOptions & { attach: string[] }) => {
+      const [{ parseDiscussionReference }, { readSubmissionFiles }] = await Promise.all([
+        import("./forum.js"),
+        import("./submit.js"),
+      ]);
       const postId = /^\d+$/u.test(post) ? parsePositiveInt(post) : parseDiscussionReference(post).postId;
       if (!postId) throw new UsageError("A reply URL needs a #p post anchor.");
       if (!text.trim()) throw new UsageError("A forum reply needs some text.");
@@ -937,7 +1012,7 @@ export function buildProgram(io: CliIO = {}): Command {
     .option("--limit <number>", "Maximum number of discussions.", parsePositiveInt, 50)
     .option("--query <query>", "Filter discussion titles by query.")
     .action(async (forumRef: string, options: OutputCommandOptions & { limit: number; query?: string }) => {
-      const client = await runtime.getClient();
+      const [client, { parseForumReference }] = await Promise.all([runtime.getClient(), import("./forum.js")]);
       const forumId = await parseForumReference(forumRef, (discussionId) => client.getForumViewCmid(discussionId));
       let refs = await client.getForumDiscussionRefs(forumId);
       if (options.query) {
@@ -953,7 +1028,7 @@ export function buildProgram(io: CliIO = {}): Command {
     .requiredOption("--text <text>", "Discussion text.")
     .action(async (forum: string, options: OutputCommandOptions & { subject: string; text: string }) => {
       if (!options.subject.trim() || !options.text.trim()) throw new UsageError("A new discussion needs a subject and text.");
-      const client = await runtime.getClient();
+      const [client, { parseForumReference }] = await Promise.all([runtime.getClient(), import("./forum.js")]);
       const forumId = await parseForumReference(forum, discussion => client.getForumViewCmid(discussion));
       if (program.opts().dryRun) return runtime.output({ planned: { forum_id: forumId, subject: options.subject, text: options.text } }, () => `Would post to forum ${forumId}: ${options.subject}\n${options.text}`, options);
       if (!await confirm({ summary: `Post a new discussion in forum ${forumId}: ${options.subject}\n${options.text}` }, { yes: Boolean(program.opts().yes), dryRun: false, interactive: human() })) return;
@@ -964,7 +1039,7 @@ export function buildProgram(io: CliIO = {}): Command {
   for (const action of ["subscribe", "unsubscribe"] as const) {
     addOutputOptions(mutating(forums.command(action).description(`${action === "subscribe" ? "Subscribe to" : "Unsubscribe from"} a forum.`).argument("<forum>", "Forum module id or URL")))
       .action(async (forum: string, options: OutputCommandOptions) => {
-        const client = await runtime.getClient();
+        const [client, { parseForumReference }] = await Promise.all([runtime.getClient(), import("./forum.js")]);
         const forumId = await parseForumReference(forum, discussion => client.getForumViewCmid(discussion));
         const subscribed = action === "subscribe";
         if (program.opts().dryRun) return runtime.output({ planned: { forum_id: forumId, subscribed } }, () => `Would ${action} forum ${forumId}.`, options);
@@ -988,14 +1063,20 @@ export function buildProgram(io: CliIO = {}): Command {
   addForumSearchCommand(forums.command("search").description("Search forum discussion titles and post text."), runtime, 20);
 
   addOutputOptions(program.command("doctor").description("Diagnose runtime, browser access, session, background jobs and MCP setup.").summary("Diagnose runtime, session and MCP setup")).action(async (options: OutputCommandOptions) => {
+    const { doctor } = await import("./doctor.js");
     const result = await doctor(io);
     await runtime.output(result, () => result.checks.map(c => `${c.status.toUpperCase()} ${c.name}: ${c.detail}${c.hint ? `\n  ${c.hint}` : ""}`).join("\n") + `\n\n${tryLines(doctorNextSteps(result.checks))}`, options);
     // A health check that always succeeds cannot be scripted against.
     if (result.checks.some(c => c.status === "fail")) process.exitCode = 3;
   });
   addOutputOptions(program.command("coverage").description("Check each command against this Moodle site with the signed-in session, one live read at a time. Nothing is created.").summary("Check which commands work on this site")).action(async (options: OutputCommandOptions) => {
+    const [{ COVERAGE_FAILURES, coverageReport }, { createProgressReporter }, { refreshLatestVersion }] = await Promise.all([
+      import("./coverage.js"),
+      import("./mcp/deployment/progress.js"),
+      import("./update-check.js"),
+    ]);
     // Asked live rather than from the daily cache: a report is only useful with the release that produced it.
-    const [client, latest] = await Promise.all([runtime.getClient(), refreshLatestVersion({ homeDir: io.homeDir, env: io.env, fetchImpl: io.fetchImpl })]);
+    const [client, latest] = await Promise.all([runtime.getClient({ noCache: true }), refreshLatestVersion({ homeDir: io.homeDir, env: io.env, fetchImpl: io.fetchImpl })]);
     const cli = { version: VERSION, latest, runtime: `${process.versions.bun ? "bun" : "node"} ${process.versions.bun ?? process.versions.node}` };
     const merged = { ...program.opts(), ...options } as OutputCommandOptions;
     // A person watches the lines arrive; anything else reads the finished report.
@@ -1033,6 +1114,7 @@ export function buildProgram(io: CliIO = {}): Command {
     .option("--purge", "Also delete local Moodle CLI configuration, receipts and cache.")
     .action(async (options: OutputCommandOptions & { remote?: boolean; purge?: boolean }) => {
       const home = io.homeDir ?? homedir();
+      const { ownedJobs } = await import("./doctor.js");
       const jobs = await ownedJobs(home);
       const receipts = await readdir(path.join(home, ".config", "moodle-cli", "mcp", "deployments")).catch(() => [] as string[]);
       const result = { jobs: jobs.map(j => j.path), remote: Boolean(options.remote), purge: Boolean(options.purge), config: path.join(home, CONFIG_DIR_NAME), cache: path.join(home, CACHE_DIR_NAME), package_command: "npm rm -g moodle-cli (or bun remove -g moodle-cli); for the standalone install: rm ~/.local/bin/moodle", remaining: options.remote ? "Only the configured Worker is removed. Other profiles remain remote." : "Remote Workers and credentials remain unless removed with moodle mcp remove." };
@@ -1040,8 +1122,9 @@ export function buildProgram(io: CliIO = {}): Command {
       if (options.purge && receipts.length && !options.remote) throw new UsageError("Managed deployment receipts exist; remove the Worker before purging its recovery information.", "Run moodle mcp remove for each configured site, then moodle uninstall --purge.");
       if (options.purge && receipts.length > 1) throw new UsageError("Multiple managed deployment receipts exist; remove each Worker before purging configuration.");
       if (!await confirm({ summary: `Remove Moodle background jobs${options.remote ? ", the configured Worker" : ""}${options.purge ? ", configuration and cache" : ""}.` }, { yes: Boolean(program.opts().yes), dryRun: false, interactive: human() })) return;
-      if (options.remote) await getMcpService().remove({ yes: true });
-      if (process.platform === "darwin") await uninstallKeepalive({ homeDir: home });
+      if (options.remote) await (await getMcpService()).remove({ yes: true });
+      if (process.platform === "darwin") await (await import("./keepalive.js")).uninstallKeepalive({ homeDir: home });
+      const { DefaultRenewalIntegration } = await import("./mcp/renewal/index.js");
       const renewal = new DefaultRenewalIntegration({ homeDirectory: home, executable: process.execPath });
       const profiles = new Set([...jobs.map(j => j.profile), ...receipts.map(n => n.replace(/\.json$/u, ""))].filter((p): p is string => Boolean(p) && /^[a-z0-9_-]+$/u.test(p!)));
       for (const profile of profiles) {
@@ -1056,7 +1139,11 @@ export function buildProgram(io: CliIO = {}): Command {
 
   addOutputOptions(auth.command("status").description("Show cached session freshness and keepalive state.")).action(
     async (options: OutputCommandOptions) => {
-      const baseUrl = await runtime.baseUrl();
+      const [baseUrl, { getAuthStatus }, { runtimeSupportsCookies }] = await Promise.all([
+        runtime.baseUrl(),
+        import("./keepalive.js"),
+        import("./mcp/self-command.js"),
+      ]);
       const status = await getAuthStatus(baseUrl, { homeDir: io.homeDir, fetchImpl: io.fetchImpl });
       const cookieSqlite = runtimeSupportsCookies();
       const note = `Runtime: ${process.versions.bun ? "bun" : "node"} ${process.versions.bun ?? process.versions.node}; ${cookieSqlite ? "SQLite cookie support available" : "needs Node 22.13+ or Bun for browser SQLite"}. Run moodle doctor.`;
@@ -1076,6 +1163,10 @@ export function buildProgram(io: CliIO = {}): Command {
       await runtime.output({ base_url: baseUrl }, () => baseUrl, options, false);
       return;
     }
+    const [{ discoverSite }, { saveBaseUrl }] = await Promise.all([
+      import("./site-discovery.js"),
+      import("./config.js"),
+    ]);
     const result = await discoverSite(address, { fetch: io.fetchImpl });
     if (result.kind === "redirected") {
       throw new ConfigError(`${address} leads to ${result.host}, which is not Moodle.`, "Sign in, then pass the address of any Moodle page you land on.");
@@ -1110,13 +1201,16 @@ export function buildProgram(io: CliIO = {}): Command {
       const humanOutput = outputFormat(options, stdout) === "table";
       // A project's config can point base_url anywhere, so the first --okta for a
       // site is confirmed. The choice is remembered per site, in the user's config.
-      if (options.okta === true && await oktaConsent(baseUrl, configOptions()) !== true) {
-        if (!await confirm({ summary: oktaConsentSummary(baseUrl) }, { yes: Boolean(program.opts().yes), dryRun: false, interactive: human() })) return;
+      if (options.okta !== undefined) {
+        const { oktaConsent, oktaConsentSummary, saveOktaConsent } = await import("./okta.js");
+        if (options.okta === true && await oktaConsent(baseUrl, configOptions()) !== true) {
+          if (!await confirm({ summary: oktaConsentSummary(baseUrl) }, { yes: Boolean(program.opts().yes), dryRun: false, interactive: human() })) return;
+        }
+        await saveOktaConsent(baseUrl, options.okta, configOptions());
       }
-      if (options.okta !== undefined) await saveOktaConsent(baseUrl, options.okta, configOptions());
       const session = options.paste
         ? await pasteLogin(baseUrl, humanOutput)
-        : await getAuthenticatedSessionWithBrowserFallback(baseUrl, {
+        : await (await import("./auth.js")).getAuthenticatedSessionWithBrowserFallback(baseUrl, {
           env: io.env,
           fetch: io.fetchImpl,
           homeDir: io.homeDir,
@@ -1126,12 +1220,17 @@ export function buildProgram(io: CliIO = {}): Command {
             ? () => stderr.write("A browser window opened. Sign in there; I'll capture the session automatically.\n")
             : undefined,
         });
+      await (await import("./read-cache.js")).clearFileReadCache(io.homeDir);
       const result = { base_url: baseUrl, userid: session.userid, cookie_source: session.cookie.source ?? "unknown" };
       await runtime.output(result, () => `Authenticated as userid ${result.userid} via ${result.cookie_source}`, options);
     },
   );
 
   async function pasteLogin(baseUrl: string, humanOutput: boolean) {
+    const [{ readSecretLine }, { authenticateWithPastedCookie }] = await Promise.all([
+      import("./secret-input.js"),
+      import("./auth.js"),
+    ]);
     const input = io.stdin ?? process.stdin;
     if (humanOutput && input.isTTY) {
       stderr.write(`Copy the ${MOODLE_SESSION_COOKIE_PREFIX} cookie for ${baseUrl} from your browser's developer tools.\nThe value is not echoed and is stored in the encrypted session cache.\n`);
@@ -1149,7 +1248,7 @@ export function buildProgram(io: CliIO = {}): Command {
       .description("Renew the Moodle session once; used by the background keepalive agent.").summary("Renew the session once")
       .option("--no-renew", "Only touch the session; skip re-login when it is expired."),
   ).action(async (options: OutputCommandOptions & { renew: boolean }) => {
-    const baseUrl = await runtime.baseUrl();
+    const [baseUrl, { keepAliveOnce }] = await Promise.all([runtime.baseUrl(), import("./keepalive.js")]);
     const result = await keepAliveOnce(baseUrl, { homeDir: io.homeDir, fetchImpl: io.fetchImpl, renewOnExpiry: options.renew });
     await runtime.output(result, () => formatKeepaliveResult(result), options);
   });
@@ -1165,8 +1264,13 @@ export function buildProgram(io: CliIO = {}): Command {
       { summary: `Install the Moodle session keepalive agent${options.interval ? ` with a ${options.interval}-minute interval` : ""}.` },
       { yes: Boolean(globals.yes), dryRun: Boolean(globals.dryRun), interactive: human() },
     )) return;
-    const baseUrl = await runtime.baseUrl();
+    const [baseUrl, { getAuthenticatedSessionWithBrowserFallback }, { installKeepalive }] = await Promise.all([
+      runtime.baseUrl(),
+      import("./auth.js"),
+      import("./keepalive.js"),
+    ]);
     await getAuthenticatedSessionWithBrowserFallback(baseUrl, { env: io.env, homeDir: io.homeDir, fetch: io.fetchImpl, noCache: true, nonInteractive: true, captureMobileToken: true });
+    await (await import("./read-cache.js")).clearFileReadCache(io.homeDir);
     const result = await installKeepalive({ homeDir: io.homeDir, intervalMinutes: options.interval });
     await runtime.output(result, () => `Keepalive installed: renews every ${result.interval_minutes} min\nAgent: ${result.plist_path}\nLog: ${result.log_path}`, options);
   });
@@ -1178,6 +1282,7 @@ export function buildProgram(io: CliIO = {}): Command {
         { summary: "Remove the Moodle session keepalive agent." },
         { yes: Boolean(globals.yes), dryRun: Boolean(globals.dryRun), interactive: human() },
       )) return;
+      const { uninstallKeepalive } = await import("./keepalive.js");
       const result = await uninstallKeepalive({ homeDir: io.homeDir });
       await runtime.output(result, () => `Keepalive removed (${result.plist_path})`, options);
     },
@@ -1185,6 +1290,7 @@ export function buildProgram(io: CliIO = {}): Command {
 
   addOutputOptions(keepalive.command("status").description("Show whether the keepalive launch agent is installed.")).action(
     async (options: OutputCommandOptions) => {
+      const { keepaliveStatus } = await import("./keepalive.js");
       const result = await keepaliveStatus(io.homeDir);
       await runtime.output(result, () => (result.installed ? `Keepalive installed (${result.plist_path})` : "Keepalive not installed"), options);
     },
@@ -1201,16 +1307,19 @@ export function buildProgram(io: CliIO = {}): Command {
     .option("--okta", "Store okta-auth's username, password and TOTP secret as Worker secrets so the Worker signs in through Okta by itself. Your university identity becomes only as safe as your Cloudflare account.")
     .action(async (options: OutputCommandOptions & { dryRun?: boolean; repair?: boolean; rotateToken?: boolean; rotateKey?: boolean; rollback?: boolean; remoteLogin?: boolean; okta?: boolean }) => {
       const dryRun = Boolean(options.dryRun || program.opts().dryRun);
-      const introduction = options.remoteLogin ? ONBOARDING_COPY.remoteIntroduction : ONBOARDING_COPY.introduction;
-      if (!dryRun && !await confirm(
-        { summary: [introduction, "", ONBOARDING_COPY.credentials, ...(options.okta ? ["", ONBOARDING_COPY.oktaSecrets] : [])].join("\n") },
-        {
-          yes: Boolean(program.opts().yes),
-          dryRun: false,
-          interactive: human(),
-        },
-      )) return;
-      const result = await getMcpService().deploy({
+      if (!dryRun) {
+        const { ONBOARDING_COPY } = await import("./mcp/deployment/onboarding.js");
+        const introduction = options.remoteLogin ? ONBOARDING_COPY.remoteIntroduction : ONBOARDING_COPY.introduction;
+        if (!await confirm(
+          { summary: [introduction, "", ONBOARDING_COPY.credentials, ...(options.okta ? ["", ONBOARDING_COPY.oktaSecrets] : [])].join("\n") },
+          {
+            yes: Boolean(program.opts().yes),
+            dryRun: false,
+            interactive: human(),
+          },
+        )) return;
+      }
+      const result = await (await getMcpService()).deploy({
         dryRun,
         repair: Boolean(options.repair),
         rotateToken: Boolean(options.rotateToken),
@@ -1227,7 +1336,7 @@ export function buildProgram(io: CliIO = {}): Command {
     .option("--verbose", "Include sanitized deployment diagnostics.")
     .option("--logs", "Include sanitized recent Worker logs.")
     .action(async (options: OutputCommandOptions & { verbose?: boolean; logs?: boolean }) => {
-      const result = await getMcpService().status({
+      const result = await (await getMcpService()).status({
         verbose: Boolean(options.verbose || program.opts().verbose),
         logs: Boolean(options.logs),
       });
@@ -1236,7 +1345,7 @@ export function buildProgram(io: CliIO = {}): Command {
 
   addOutputOptions(mutating(mcp.command("login").description("Acquire and upload a fresh Moodle session."))).action(
     async (options: OutputCommandOptions) => {
-      await outputMcpResult(runtime, await getMcpService().login(), options);
+      await outputMcpResult(runtime, await (await getMcpService()).login(), options);
     },
   );
 
@@ -1254,12 +1363,12 @@ export function buildProgram(io: CliIO = {}): Command {
           { yes: Boolean(program.opts().yes), dryRun: false, interactive: true },
         )) return;
       }
-      const result = await getMcpService().connect({ client, mode: options.mode, showToken: Boolean(options.showToken) });
+      const result = await (await getMcpService()).connect({ client, mode: options.mode, showToken: Boolean(options.showToken) });
       await outputMcpResult(runtime, result, options);
     });
 
   addOutputOptions(mcp.command("clients").description("List pending and approved OAuth clients.")).action(async (options: OutputCommandOptions) => {
-    await outputMcpResult(runtime, await getMcpService().manageClients({}), options);
+    await outputMcpResult(runtime, await (await getMcpService()).manageClients({}), options);
   });
   addOutputOptions(mutating(mcp.command("revoke").description("Revoke an OAuth client or all OAuth access.").argument("[client-id]", "OAuth client id; omit with --all")))
     .option("--all", "Revoke every client, token, pending authorization, and pairing window.")
@@ -1270,18 +1379,18 @@ export function buildProgram(io: CliIO = {}): Command {
         : "Revoke all OAuth access: every client, token, pending authorization, and pairing window. Claude and every other connected client lose access at once and have to pair again.";
       if (program.opts().dryRun) return runtime.output({ planned: "revoke", client_id: clientId ?? null, all: Boolean(options.all) }, () => summary, options);
       if (!await confirm({ summary }, { yes: Boolean(program.opts().yes), dryRun: false, interactive: human() })) return;
-      await outputMcpResult(runtime, await getMcpService().manageClients({ revoke: true, clientId }), options);
+      await outputMcpResult(runtime, await (await getMcpService()).manageClients({ revoke: true, clientId }), options);
     });
 
   addOutputOptions(mutating(mcp.command("pair").description("Open a pairing window so Claude can connect to the remote MCP server.").summary("Open a pairing window for Claude"))).action(
     async (options: OutputCommandOptions) => {
-      await outputMcpResult(runtime, await getMcpService().pair(), options);
+      await outputMcpResult(runtime, await (await getMcpService()).pair(), options);
     },
   );
 
   addOutputOptions(mutating(mcp.command("remove").description("Remove one managed Moodle MCP deployment."))).action(
     async (options: OutputCommandOptions) => {
-      await outputMcpResult(runtime, await getMcpService().remove({ yes: Boolean(program.opts().yes) }), options);
+      await outputMcpResult(runtime, await (await getMcpService()).remove({ yes: Boolean(program.opts().yes) }), options);
     },
   );
 
@@ -1289,46 +1398,52 @@ export function buildProgram(io: CliIO = {}): Command {
   // client configurations that already pass it.
   mcp.command("serve").description("Run the local Moodle MCP server over stdio.").option("--stdio", "Use JSON messages over stdio (the default).").action(
     async () => {
-      await getMcpService().serveStdio();
+      await (await getMcpService()).serveStdio();
     },
   );
 
   mcp.command("bridge").description("Bridge a stdio MCP client to the managed remote server.")
     .option("--profile <profile>", "Use a specific managed Moodle profile.")
     .action(async (options: { profile?: string }) => {
-      await getMcpService().bridge(options.profile);
+      await (await getMcpService()).bridge(options.profile);
     });
 
   const renewal = mcp.command("renewal").description("Run the installed managed-session renewal job.");
   addOutputOptions(renewal.command("run").description("Check and renew one managed Moodle session."))
     .requiredOption("--profile <profile>", "Use a specific managed Moodle profile.")
     .action(async (options: OutputCommandOptions & { profile: string }) => {
-      await outputMcpResult(runtime, await getMcpService().renew(options.profile), options);
+      await outputMcpResult(runtime, await (await getMcpService()).renew(options.profile), options);
     });
 
   const mcpSession = mcp.command("session").description("Advanced managed-session operations.");
   addOutputOptions(mutating(mcpSession.command("push").description("Upload a Moodle cookie from standard input.").option("--stdin", "Read the cookie from standard input.")))
     .action(async (options: OutputCommandOptions & { stdin?: boolean }) => {
       if (!options.stdin) throw new UsageError("moodle mcp session push requires --stdin.");
-      await outputMcpResult(runtime, await getMcpService().pushSessionFromStdin(), options);
+      await outputMcpResult(runtime, await (await getMcpService()).pushSessionFromStdin(), options);
     });
 
   addOutputOptions(program.command("commands").description("Describe the complete command tree.")).action(
     async (options: OutputCommandOptions) => {
+      const { describeProgram } = await import("./command-contract.js");
       const description = describeProgram(program);
       await runtime.output(description, () => JSON.stringify(description, null, 2), options);
     },
   );
 
   const skills = program.command("skills").description("Show skill metadata or delegate to the shared skills CLI.").summary("Install the Moodle skill for coding agents");
-  skills.action(() => {
+  skills.action(async () => {
+    const { formatSkillSummary } = await import("./skills.js");
     write(`${formatSkillSummary()}\n`);
   });
-  skills.command("generate").description("Regenerate the agent skill bundle from the CLI command tree.").action(() => {
+  skills.command("generate").description("Regenerate the agent skill bundle from the CLI command tree.").action(async () => {
+    const { writeGeneratedSkill } = await import("./skills.js");
     writeGeneratedSkill(program);
     write("Generated Moodle skill bundle\n");
   });
-  skills.command("add").description("Install the published skill through npx skills add.").allowUnknownOption(true).action((_options, command) => installSkill(command.args));
+  skills.command("add").description("Install the published skill through npx skills add.").allowUnknownOption(true).action(async (_options, command) => {
+    const { installSkill } = await import("./skills.js");
+    installSkill(command.args);
+  });
 
   for (const [title, names] of Object.entries(HELP_SECTIONS)) {
     // Placed in the order the list names them: that order is the help page.
@@ -1355,6 +1470,10 @@ const HELP_SECTIONS: Readonly<Record<string, readonly string[]>> = {
 export async function runCli(argv = process.argv, io: CliIO = {}): Promise<number> {
   const stderr = io.stderr ?? process.stderr;
   const stdout = io.stdout ?? process.stdout;
+  if (argv.length === 3 && (argv[2] === "--version" || argv[2] === "-V")) {
+    stdout.write(`${VERSION}\n`);
+    return 0;
+  }
   const args = insertDefaultVerb(argv.slice(2), NOUNS);
   const ui = createUi({
     input: io.stdin ?? process.stdin,
@@ -1366,18 +1485,27 @@ export async function runCli(argv = process.argv, io: CliIO = {}): Promise<numbe
       format: errorOutputFormat(args, stdout),
     }) === "human",
   });
-  const indicator = { settle: () => {} };
+  const indicator: { settle: () => void; flush?: () => Promise<void> } = { settle: () => {} };
+  const env = io.env ?? process.env;
+  const skipUpdateCheck = Boolean(env.MOODLE_NO_UPDATE_CHECK || env.CI)
+    || args.some((arg) => arg === "--version" || arg === "-V" || arg === "--help" || arg === "-h");
   let update: UpdateOffer | undefined;
+  let updateMod: typeof import("./update-check.js") | undefined;
   try {
-    update = await updateOffer(args, { homeDir: io.homeDir, env: io.env });
-    await parseWithPrompts(() => buildProgram({ ...io, rootArgs: args, update, indicator }), args, { ui, fillers: { unit: pickUnit(io, ui) } });
+    if (!skipUpdateCheck) {
+      updateMod = await import("./update-check.js");
+      update = await updateMod.updateOffer(args, { homeDir: io.homeDir, env: io.env });
+    }
+    await parseWithPrompts(() => buildProgram({ ...io, rootArgs: args, update, indicator }), args, { ui, fillers: { unit: pickUnit(io, ui, args) } });
     indicator.settle();
-    await updateNotice(update, stderr, { homeDir: io.homeDir });
+    await indicator.flush?.();
+    if (update && updateMod) await updateMod.updateNotice(update, stderr, { homeDir: io.homeDir });
     return 0;
   } catch (error) {
     indicator.settle();
+    await indicator.flush?.();
     if (isInformationalExit(error)) {
-      await updateNotice(update, stderr, { homeDir: io.homeDir });
+      if (update && updateMod) await updateMod.updateNotice(update, stderr, { homeDir: io.homeDir });
       return 0;
     }
     const format = errorOutputFormat(args, stdout);
@@ -1419,7 +1547,12 @@ function doctorNextSteps(checks: ReadonlyArray<{ name: string; status: string }>
 }
 
 async function dispatchUrl(runtime: Runtime, target: string, options: OutputCommandOptions): Promise<void> {
-  const client = await runtime.getClient();
+  const [client, { resolveTopLevelUrl }, { createIntentService }, { createMoodleGateway }] = await Promise.all([
+    runtime.getClient(),
+    import("./url-resolver.js"),
+    import("./intents.js"),
+    import("./mcp/gateway.js"),
+  ]);
   const resolved = await resolveTopLevelUrl(client.baseUrl, target, (url) => client.resolveCourseIdForUrl(url));
   const [first] = resolved.args ?? [];
   if (!first) {
@@ -1430,7 +1563,8 @@ async function dispatchUrl(runtime: Runtime, target: string, options: OutputComm
   switch (resolved.commandName) {
     case "assign": case "quiz": case "resource": case "link": case "page": case "folder": {
       const loaders = { assign: () => client.getAssignment(Number(first)), quiz: () => client.getQuiz(Number(first)), resource: () => client.getResource(Number(first)), link: () => client.getLink(Number(first)), page: () => client.getPage(Number(first)), folder: () => client.getFolder(Number(first)) };
-      result = { item: activitySchema.parse(stripEmpty(itemRow({ ...await loaders[resolved.commandName](), type: resolved.commandName }))) };
+      const [detail, { activitySchema }] = await Promise.all([loaders[resolved.commandName](), import("./intent-contract.js")]);
+      result = { item: activitySchema.parse(stripEmpty(itemRow({ ...detail, type: resolved.commandName }))) };
       break;
     }
     case "course": result = await service.run("unit", { unit: Number(first) }); break;
@@ -1467,10 +1601,14 @@ function addForumSearchCommand(command: Command, runtime: Runtime, defaultLimit:
     .option("--limit-discussions <number>", "Maximum number of discussions per forum.", parsePositiveInt)
     .option("--limit <number>", "Maximum number of matches.", parsePositiveInt, defaultLimit)
     .action(async (query: string, options: OutputCommandOptions & { course?: string; unit?: string; forum?: string; titlesOnly?: boolean; unreadOnly?: boolean; recent?: boolean; limitForums?: number; limitDiscussions?: number; limit: number }) => {
-      const client = await runtime.getClient();
+      const [client, { createIntentService }, { createMoodleGateway }] = await Promise.all([
+        runtime.getClient(),
+        import("./intents.js"),
+        import("./mcp/gateway.js"),
+      ]);
       const courseId = options.unit || options.course ? await client.resolveCourseReference((options.unit || options.course)!) : undefined;
       const forumCmid = options.forum
-        ? await parseForumReference(options.forum, (discussionId) => client.getForumViewCmid(discussionId))
+        ? await (await import("./forum.js")).parseForumReference(options.forum, (discussionId) => client.getForumViewCmid(discussionId))
         : undefined;
       const result = await createIntentService(createMoodleGateway(client)).run("search_forums", { query, courseId, forumId: forumCmid, limit: runtime.count("limit", options.limit), includePostText: true, titlesOnly: options.titlesOnly, unreadOnly: options.unreadOnly, sortBy: options.recent ? "recent" : "relevance", maxForums: options.limitForums, maxDiscussionsPerForum: options.limitDiscussions });
       await runtime.output(result, () => runtime.screen(result, options), options);
@@ -1597,7 +1735,7 @@ function parseFields(data: unknown, value?: string): string[] | undefined {
 }
 
 // A person who typed `moodle activities` is shown their units rather than a usage error.
-function pickUnit(io: CliIO, ui: Ui): ArgumentFiller {
+function pickUnit(io: CliIO, ui: Ui, args: readonly string[] = []): ArgumentFiller {
   return async () => {
     const spin = ui.spinner();
     spin.start("Loading your units");
@@ -1611,11 +1749,23 @@ function pickUnit(io: CliIO, ui: Ui): ArgumentFiller {
   };
 
   async function selectUnit(spin: ReturnType<Ui["spinner"]>): Promise<string> {
+    const [{ loadConfig }, { createMoodleClient }] = await Promise.all([import("./config.js"), import("./client.js")]);
     const { baseUrl } = await loadConfig({ env: io.env, cwd: io.cwd, homeDir: io.homeDir, stdin: io.stdin, stderr: (io.stderr ?? process.stderr) as NodeJS.WritableStream, fetch: io.fetchImpl });
-    const client = await createMoodleClient(baseUrl, { env: io.env, fetchImpl: io.fetchImpl, homeDir: io.homeDir });
-    const courses = await client.getCourses();
-    spin.stop(`${courses.length} units`);
-    return ui.select("Which unit?", courses.map(course => ({ value: String(course.id), label: course.fullname, ...(course.shortname ? { hint: course.shortname } : {}) })));
+    const client = await createMoodleClient(baseUrl, {
+      env: io.env,
+      fetchImpl: io.fetchImpl,
+      homeDir: io.homeDir,
+      enableReadCache: !io.fetchImpl || io.homeDir !== undefined,
+      noCache: args.includes("--no-cache"),
+      fresh: args.includes("--fresh"),
+    });
+    try {
+      const courses = await client.getCourses();
+      spin.stop(`${courses.length} units`);
+      return ui.select("Which unit?", courses.map(course => ({ value: String(course.id), label: course.fullname, ...(course.shortname ? { hint: course.shortname } : {}) })));
+    } finally {
+      await client.flushReadCache().catch(() => undefined);
+    }
   }
 }
 

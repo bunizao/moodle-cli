@@ -1,5 +1,6 @@
 import { createTheme, type Theme } from "@bunizao/cli-kit";
 
+import { clearFileReadCache } from "../read-cache.js";
 import { deleteCachedSession } from "../session-cache.js";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -442,6 +443,7 @@ class DefaultMcpCommandService implements McpCommandService {
       // leaving the terminal blank.
       progress.begin("Reading your Moodle session (a browser sign-in may be required)");
       const recovery = await this.deployment(false).recover(profile);
+      await clearFileReadCache(this.homeDirectory);
       const theme = this.theme();
       const done = (line: string) => `${theme.tone("success", "✓")} ${line}`;
       return {

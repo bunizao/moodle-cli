@@ -13,6 +13,8 @@ export interface CredentialBackend {
   read(profile: string): Promise<DeploymentCredentials | null>;
   write(profile: string, credentials: DeploymentCredentials): Promise<void>;
   delete(profile: string): Promise<void>;
+  /** Optional fast existence check so read() can skip deleting an absent fallback file. */
+  exists?(profile: string): boolean;
 }
 
 export class CredentialBackendUnavailableError extends Error {
@@ -42,7 +44,9 @@ export class SafeCredentialStore {
     }
 
     if (preferredValue) {
-      if (this.protectedOnly) await this.fallback.delete(profile);
+      if (this.protectedOnly && (this.fallback.exists ? this.fallback.exists(profile) : true)) {
+        await this.fallback.delete(profile);
+      }
       return preferredValue;
     }
     const legacy = await this.fallback.read(profile);

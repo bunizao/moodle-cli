@@ -2,7 +2,7 @@ import { defineConfig } from "tsup";
 
 export default defineConfig({
   entry: {
-    moodle: "src/cli.ts",
+    moodle: "src/cli-entry.ts",
   },
   format: ["esm"],
   target: "node22",
@@ -11,7 +11,8 @@ export default defineConfig({
   clean: true,
   sourcemap: false,
   dts: false,
-  splitting: false,
+  splitting: true,
+  minify: true,
   banner: {
     js: "#!/usr/bin/env node",
   },

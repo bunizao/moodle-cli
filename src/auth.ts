@@ -1,5 +1,4 @@
 import { fetchWithSession } from "./session-fetch.js";
-import { ALL_PROFILES, getCookies } from "@steipete/sweet-cookie";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -10,10 +9,11 @@ import {
   LOGIN_PATH,
   MOODLE_SESSION_COOKIE_PREFIX,
 } from "./constants.js";
-import { browserCookieStores, cookieStoresBlocked, unreadableCookieStores, type CookieStore } from "./cookie-stores.js";
-import { CdpError, cdpProfileDir, findChromiumBrowser, loginWithCdp, type CdpCookie, type CdpLoginOptions, type CdpLoginResult } from "./cdp-login.js";
-import { fetchMobileToken, mintSessionFromMobileToken, readSiteAuthProfile, type MobileToken } from "./mobile-login-core.js";
+import type { CookieStore } from "./cookie-stores.js";
+import type { CdpCookie, CdpLoginOptions, CdpLoginResult } from "./cdp-login.js";
+import type { MobileToken } from "./mobile-login-core.js";
 import { AuthError, asNetworkError } from "./errors.js";
+import { clearFileReadCache } from "./read-cache.js";
 import {
   deleteCachedSession,
   readCachedSession,
@@ -21,7 +21,7 @@ import {
   type CachedSession,
 } from "./session-cache.js";
 import { isSiteLoginUrl, siteRootPath, siteUrl } from "./site-root.js";
-import { OktaSignInFailed, sessionFromOkta, type OktaSourceOptions } from "./okta.js";
+import type { OktaSourceOptions } from "./okta.js";
 
 export interface MoodleSessionCookie {
   name: string;
@@ -152,6 +152,7 @@ export async function getAuthenticatedSession(
   }
 
   // Opt-in, and silent for anyone without `okta` installed.
+  const { sessionFromOkta } = await import("./okta.js");
   const oktaSession = await sessionFromOkta(loginUrl(baseUrl), options, (cookies) => firstValidSession(
     baseUrl,
     matchingMoodleSessionCookies(cookies.map((cookie) => ({ ...cookie, source: "okta" })), baseUrl),
@@ -163,6 +164,7 @@ export async function getAuthenticatedSession(
   }
 
   // Every command lands here, so it must name the same cause as auth login does.
+  const { browserCookieStores, unreadableCookieStores } = await import("./cookie-stores.js");
   const stores = await browserCookieStores({ homeDir: options.homeDir, platform: options.platform });
   throw new AuthError(
     `No usable MoodleSession found for ${baseUrl}.`,
@@ -203,7 +205,7 @@ export async function getAuthenticatedSessionWithBrowserFallback(
     return await getAuthenticatedSession(baseUrl, authOptions);
   } catch (error) {
     // An Okta sign-in the user asked for fails loudly instead of opening a browser.
-    if (!(error instanceof AuthError) || error instanceof OktaSignInFailed) {
+    if (!(error instanceof AuthError) || error.name === "OktaSignInFailed") {
       throw error;
     }
   }
@@ -223,9 +225,10 @@ export async function getAuthenticatedSessionWithBrowserFallback(
   // Instead, sign in through a Chromium the CLI drives over CDP and read the
   // cookie straight from that live browser. When no browser exists to drive and
   // the store is also unreadable, the store error is still the honest cause.
-  const probeBrowser = options.findBrowser ?? findChromiumBrowser;
+  const probeBrowser = options.findBrowser ?? (await import("./cdp-login.js")).findChromiumBrowser;
   const hasBrowser = Boolean(await probeBrowser({ ...(options as CdpLoginOptions) }));
   if (!hasBrowser) {
+    const { browserCookieStores, cookieStoresBlocked, unreadableCookieStores } = await import("./cookie-stores.js");
     const stores = await browserCookieStores({ homeDir: options.homeDir, platform: options.platform });
     if (cookieAccessBlocked(cookieWarnings) || cookieStoresBlocked(stores)) {
       throw new AuthError(
@@ -250,7 +253,8 @@ function toSessionCookie(cookie: CdpCookie): MoodleSessionCookie {
  */
 async function loginViaCdp(baseUrl: string, options: BrowserLoginOptions): Promise<AuthenticatedSession> {
   const validate = options.validateSession ?? validateSessionWithFetch(options);
-  const runCdp = options.cdpLogin ?? loginWithCdp;
+  const cdp = options.cdpLogin ? null : await import("./cdp-login.js");
+  const runCdp = options.cdpLogin ?? cdp!.loginWithCdp;
   const url = loginUrl(baseUrl);
   let resolved: { cookie: MoodleSessionCookie; context: SessionValidation } | null = null;
   let lastChecked = "";
@@ -277,8 +281,9 @@ async function loginViaCdp(baseUrl: string, options: BrowserLoginOptions): Promi
       },
     });
   } catch (error) {
-    if (error instanceof CdpError) {
-      throw new AuthError(error.message, error.hint ?? authFailureHint(baseUrl, [], options.platform, [], options.env));
+    if (error instanceof Error && error.name === "CdpError") {
+      const hint = "hint" in error && typeof error.hint === "string" ? error.hint : undefined;
+      throw new AuthError(error.message, hint ?? authFailureHint(baseUrl, [], options.platform, [], options.env));
     }
     throw error;
   }
@@ -384,17 +389,18 @@ export async function defaultBrowserCookieProvider(
   baseUrl: string,
   options: AuthOptions = {},
 ): Promise<MoodleSessionCookie[]> {
-  const primary = await getCookies({
+  const sweetCookie = await import("@steipete/sweet-cookie");
+  const primary = await sweetCookie.getCookies({
     url: baseUrl,
     browsers: ["chrome", "edge", "firefox", "safari"],
-    chromeProfile: ALL_PROFILES,
-    edgeProfile: ALL_PROFILES,
-    firefoxProfile: ALL_PROFILES,
+    chromeProfile: sweetCookie.ALL_PROFILES,
+    edgeProfile: sweetCookie.ALL_PROFILES,
+    firefoxProfile: sweetCookie.ALL_PROFILES,
     mode: "merge",
   });
   const braveProfiles = await braveProfilePaths(options);
   const brave = braveProfiles.length
-    ? await getCookies({ url: baseUrl, browsers: ["chrome"], chromeProfile: braveProfiles, mode: "merge" })
+    ? await sweetCookie.getCookies({ url: baseUrl, browsers: ["chrome"], chromeProfile: braveProfiles, mode: "merge" })
     : { cookies: [], warnings: [] as string[] };
 
   // sweet-cookie reports unreadable stores here and documents that warnings never
@@ -553,6 +559,7 @@ export function authFailureHint(
 
 export async function invalidateCachedSession(baseUrl: string, options: AuthOptions = {}): Promise<void> {
   await deleteCachedSession(baseUrl, cacheOptions(options));
+  await clearFileReadCache(options.homeDir);
 }
 
 export function parseSessionContext(html: string): SessionValidation | null {
@@ -656,6 +663,8 @@ async function refreshSessionCache(
     if (previous?.userid === context.userid) {
       if (previous.unavailable?.length) session.unavailable = previous.unavailable;
       if (previous.user) session.user = previous.user;
+      if (previous.siteLabels) session.siteLabels = previous.siteLabels;
+      if (previous.coursesCache) session.coursesCache = previous.coursesCache;
       // Only carry forward a token that can actually renew. A token without a
       // privatetoken is useless for the autologin key, so dropping it lets the
       // capture below fetch a real one instead of pinning the dead value.
@@ -688,6 +697,7 @@ async function captureMobileToken(
 ): Promise<{ supported?: boolean; token?: MobileToken }> {
   const fetchImpl = options.fetch ?? globalThis.fetch;
   try {
+    const { fetchMobileToken, readSiteAuthProfile } = await import("./mobile-login-core.js");
     const profile = await readSiteAuthProfile(baseUrl, fetchImpl);
     if (profile && !profile.mobileService) return { supported: false };
     const token = (await fetchMobileToken(baseUrl, cookie, fetchImpl)) ?? undefined;
@@ -711,6 +721,7 @@ export async function mintValidatedSession(
 ): Promise<{ cookie: MoodleSessionCookie; context: SessionValidation } | null> {
   if (!stored.mobileToken?.privatetoken) return null;
   const fetchImpl = options.fetch ?? globalThis.fetch;
+  const { mintSessionFromMobileToken } = await import("./mobile-login-core.js");
   // Unreachable or refused, the CLI falls back to the browser either way.
   const minted = await mintSessionFromMobileToken(baseUrl, stored.userid, stored.mobileToken, fetchImpl).catch(() => null);
   if (!minted) return null;

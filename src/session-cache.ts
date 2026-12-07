@@ -1,9 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { createDefaultCredentialStore } from "./mcp/credentials/node-store.js";
-import { createEncryptionKeyring, decryptValue, encryptValue } from "./worker/crypto.js";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createEncryptionKeyring, decryptValue, encryptValue, type EncryptionKeyring } from "./worker/crypto.js";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import type { UserInfo } from "./models.js";
+import type { Course, UserInfo } from "./models.js";
+import { clearFileReadCache } from "./read-cache.js";
+import type { SiteLabels } from "./site-labels.js";
 import { dirname, join } from "node:path";
 import {
   CACHE_DIR_NAME,
@@ -11,6 +13,8 @@ import {
   SESSION_CACHE_FILENAME,
 } from "./constants.js";
 import { sameSiteRoot } from "./site-root.js";
+
+export const COURSES_CACHE_TTL_MS = 5 * 60 * 1000;
 
 export interface CachedSession {
   baseUrl: string;
@@ -25,6 +29,10 @@ export interface CachedSession {
   // Site services already reported as disabled, and the profile the dashboard gave us.
   unavailable?: string[];
   user?: UserInfo;
+  // Localized label strings from core_get_strings, immutable for a site+language.
+  siteLabels?: SiteLabels;
+  // Short-TTL enrolled course list so repeated CLI invocations skip an extra round trip.
+  coursesCache?: { at: number; courses: Course[] };
   // A durable Moodle mobile Web Service token, when the site offers one. It
   // renews the session cookie without a browser; see mobile-login-core.ts.
   mobileToken?: { wstoken: string; privatetoken?: string };
@@ -68,6 +76,8 @@ export function isCachedSessionFresh(
   return !session.cookieInvalidated && age >= 0 && age <= ttlMs;
 }
 
+const decodedSessionCache = new Map<string, { raw: string; session: CachedSession | null }>();
+
 export async function readCachedSession(
   baseUrl: string,
   options: SessionCacheOptions = {},
@@ -89,18 +99,26 @@ export async function readCachedSession(
   }
 
   let session: CachedSession | null;
-  try {
-    const value: unknown = JSON.parse(raw);
-    if (isRecord(value) && value.version === 2 && typeof value.encrypted_session === "string") {
-      const keyring = await createEncryptionKeyring(await cacheEncryptionKey(options));
-      session = parseCachedSession((await decryptValue(value.encrypted_session, keyring)).value);
-    } else {
-      session = parseCachedSession(raw);
-      if (session) await writeCachedSession(session, { ...options, noCache: false });
+  const canMemo = !options.fs && !options.encryptionKey;
+  const memoHit = canMemo ? decodedSessionCache.get(path) : undefined;
+  if (memoHit && memoHit.raw === raw) {
+    session = memoHit.session;
+  } else {
+    try {
+      const value: unknown = JSON.parse(raw);
+      if (isRecord(value) && value.version === 2 && typeof value.encrypted_session === "string") {
+        const keyring = await cacheKeyring(options);
+        session = parseCachedSession((await decryptValue(value.encrypted_session, keyring)).value);
+      } else {
+        session = parseCachedSession(raw);
+        if (session) await writeCachedSession(session, { ...options, noCache: false });
+      }
+      if (canMemo) decodedSessionCache.set(path, { raw, session });
+    } catch {
+      if (parseCachedSession(raw)) await fs.rm(path, { force: true });
+      if (canMemo) decodedSessionCache.delete(path);
+      return null;
     }
-  } catch {
-    if (parseCachedSession(raw)) await fs.rm(path, { force: true });
-    return null;
   }
   if (!session || !sameBaseUrl(session.baseUrl, baseUrl)) {
     return null;
@@ -110,6 +128,8 @@ export async function readCachedSession(
   return options.allowExpired || isCachedSessionFresh(session, ttlMs, options.now ?? Date.now) ? session : null;
 }
 
+let sessionWriteSeq = 0;
+
 export async function writeCachedSession(
   session: CachedSession,
   options: SessionCacheOptions = {},
@@ -117,11 +137,27 @@ export async function writeCachedSession(
   if (options.noCache) return;
   const fs = options.fs ?? nodeFs;
   const path = sessionCachePath(options.homeDir);
-  const keyring = await createEncryptionKeyring(await cacheEncryptionKey(options));
+  const keyring = await cacheKeyring(options);
   const encrypted = { version: 2, encrypted_session: await encryptValue(JSON.stringify(session), keyring) };
+  const serialized = `${JSON.stringify(encrypted)}\n`;
   await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await fs.writeFile(path, `${JSON.stringify(encrypted)}\n`, { encoding: "utf8", mode: 0o600 });
-  await fs.chmod(path, 0o600);
+  if (!options.fs) {
+    const temp = `${path}.${process.pid}.${++sessionWriteSeq}.tmp`;
+    try {
+      await writeFile(temp, serialized, { encoding: "utf8", mode: 0o600 });
+      await rename(temp, path);
+      await chmod(path, 0o600).catch(() => undefined);
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  } else {
+    await fs.writeFile(path, serialized, { encoding: "utf8", mode: 0o600 });
+    await fs.chmod(path, 0o600);
+  }
+  if (!options.fs && !options.encryptionKey) {
+    decodedSessionCache.set(path, { raw: serialized, session });
+  }
 }
 
 export async function deleteCachedSession(
@@ -134,12 +170,17 @@ export async function deleteCachedSession(
   }
 
   const fs = options.fs ?? nodeFs;
+  const path = sessionCachePath(options.homeDir);
+  decodedSessionCache.delete(path);
   try {
-    await fs.rm(sessionCachePath(options.homeDir), { force: true });
+    await fs.rm(path, { force: true });
   } catch (error) {
     if (!isMissingFileError(error)) {
       throw error;
     }
+  }
+  if (!options.fs) {
+    await clearFileReadCache(options.homeDir);
   }
 }
 
@@ -178,6 +219,10 @@ function parseCachedSession(raw: string): CachedSession | null {
     ...(typeof session.cookieSource === "string" ? { cookieSource: session.cookieSource } : {}),
     ...(Array.isArray(session.unavailable) && session.unavailable.every((name) => typeof name === "string") ? { unavailable: session.unavailable } : {}),
     ...(isRecord(session.user) && typeof session.user.fullname === "string" && typeof session.user.userid === "number" ? { user: session.user as unknown as UserInfo } : {}),
+    ...(isValidSiteLabels(session.siteLabels) ? { siteLabels: session.siteLabels } : {}),
+    ...(isRecord(session.coursesCache) && typeof session.coursesCache.at === "number" && Array.isArray(session.coursesCache.courses)
+      ? { coursesCache: { at: session.coursesCache.at, courses: session.coursesCache.courses as Course[] } }
+      : {}),
     ...(isRecord(session.mobileToken) && typeof session.mobileToken.wstoken === "string"
       ? { mobileToken: { wstoken: session.mobileToken.wstoken, ...(typeof session.mobileToken.privatetoken === "string" ? { privatetoken: session.mobileToken.privatetoken } : {}) } }
       : {}),
@@ -198,6 +243,26 @@ function isMissingFileError(error: unknown): boolean {
 }
 
 const pendingCacheKeys = new Map<string, Promise<string>>();
+const pendingKeyrings = new Map<string, Promise<EncryptionKeyring>>();
+
+function isValidSiteLabels(value: unknown): value is SiteLabels {
+  if (!isRecord(value)) return false;
+  return Object.values(value).every((items) => Array.isArray(items) && items.every((item) => typeof item === "string"));
+}
+
+async function cacheKeyring(options: SessionCacheOptions): Promise<EncryptionKeyring> {
+  if (options.encryptionKey) {
+    return createEncryptionKeyring(await options.encryptionKey());
+  }
+  const homeDirectory = options.homeDir ?? homedir();
+  let pending = pendingKeyrings.get(homeDirectory);
+  if (!pending) {
+    pending = cacheEncryptionKey(options).then((secret) => createEncryptionKeyring(secret));
+    pendingKeyrings.set(homeDirectory, pending);
+    pending.catch(() => pendingKeyrings.delete(homeDirectory));
+  }
+  return pending;
+}
 
 async function cacheEncryptionKey(options: SessionCacheOptions): Promise<string> {
   if (options.encryptionKey) return options.encryptionKey();

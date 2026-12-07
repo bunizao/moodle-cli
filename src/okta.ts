@@ -33,7 +33,9 @@ export interface OktaCli {
  * An Okta sign-in the user asked for that did not work. The browser sign-in must
  * not swallow it: the user asked for Okta, and the reason is in this message.
  */
-export class OktaSignInFailed extends AuthError {}
+export class OktaSignInFailed extends AuthError {
+  override readonly name = "OktaSignInFailed";
+}
 
 export interface OktaSourceOptions {
   /** True for `moodle auth login --okta`, false for --no-okta; otherwise the saved consent for the site decides. */
