@@ -230,7 +230,8 @@ async function authorizeMcpRequest(
   if (!token) return false;
   const authBroker = resolveAuthBroker(dependencies, env, url);
   if (authBroker instanceof Response) return false;
-  return Boolean(await authBroker.verifyAccessToken(token, `${issuerOrigin(url, env)}${MCP_PATH}`));
+  const resource = `${issuerOrigin(url, env)}${MCP_PATH}`;
+  return Boolean(await authBroker.verifyAccessToken(token, resource));
 }
 
 function issuerOrigin(url: URL, env: WorkerEnv): string {

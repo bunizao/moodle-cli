@@ -309,14 +309,15 @@ async function fileFromActivity(
 
 function resourceLinks(html: string, baseUrl: string): Array<{ name: string; url: string }> {
   const root = parse(html);
-  const entries = root
-    .querySelectorAll(".resourceworkaround a[href], .resourcecontent a[href], a.resourceworkaround[href]")
-    .map((link) => ({
-      name: link.textContent.trim(),
-      url: new URL(link.getAttribute("href") ?? "", baseUrl).toString(),
-    }))
-    .filter((entry) => entry.url !== baseUrl);
-  return entries.filter((entry, index) => entries.findIndex((candidate) => candidate.url === entry.url) === index);
+  const seen = new Set<string>();
+  const result: Array<{ name: string; url: string }> = [];
+  for (const link of root.querySelectorAll(".resourceworkaround a[href], .resourcecontent a[href], a.resourceworkaround[href]")) {
+    const url = new URL(link.getAttribute("href") ?? "", baseUrl).toString();
+    if (url === baseUrl || seen.has(url)) continue;
+    seen.add(url);
+    result.push({ name: link.textContent.trim(), url });
+  }
+  return result;
 }
 
 async function readBoundedBody(response: Response, maxBytes: number): Promise<Uint8Array> {
@@ -371,9 +372,10 @@ function isHtml(response: Response): boolean {
 }
 
 function looksLikeLoginPage(html: string): boolean {
+  if (/<title>\s*(?:log in|login)/iu.test(html)) return true;
+  if (!html.includes("/login/") && !html.includes("password") && !html.includes("page-login-index")) return false;
   const root = parse(html);
-  return root.querySelector('form[action*="/login/"], input[name="password"], #page-login-index') !== null
-    || /<title>\s*(?:log in|login)/iu.test(html);
+  return root.querySelector('form[action*="/login/"], input[name="password"], #page-login-index') !== null;
 }
 
 function contentType(response: Response): string {
@@ -424,7 +426,15 @@ function publicFileUrl(value: string): string {
   return url.toString();
 }
 
+type NodeBufferCtor = {
+  from(buffer: ArrayBufferLike, byteOffset: number, length: number): { toString(encoding: "base64"): string };
+};
+
 function encodeBase64(content: Uint8Array): string {
+  const NodeBuffer = (globalThis as { Buffer?: NodeBufferCtor }).Buffer;
+  if (NodeBuffer) {
+    return NodeBuffer.from(content.buffer, content.byteOffset, content.byteLength).toString("base64");
+  }
   let binary = "";
   for (let offset = 0; offset < content.byteLength; offset += 32_768) {
     binary += String.fromCharCode(...content.subarray(offset, offset + 32_768));

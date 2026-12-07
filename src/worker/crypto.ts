@@ -32,12 +32,15 @@ export async function createEncryptionKeyring(currentSecret: string, previousSec
   return { current, keys };
 }
 
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+
 export async function encryptValue(value: string, keyring: EncryptionKeyring): Promise<string> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ciphertext = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
     keyring.current.key,
-    new TextEncoder().encode(value),
+    TEXT_ENCODER.encode(value),
   );
   return JSON.stringify({
     version: 1,
@@ -57,14 +60,14 @@ export async function decryptValue(encrypted: string, keyring: EncryptionKeyring
     fromBase64Url(envelope.ciphertext),
   );
   return {
-    value: new TextDecoder().decode(plaintext),
+    value: TEXT_DECODER.decode(plaintext),
     keyId: envelope.keyId,
     needsRotation: envelope.keyId !== keyring.current.id,
   };
 }
 
 async function deriveEncryptionKey(secret: string): Promise<EncryptionKey> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret)));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(secret)));
   const key = await crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
   const id = Array.from(digest.slice(0, 8), (byte) => byte.toString(16).padStart(2, "0")).join("");
   return { id, key };
@@ -88,12 +91,21 @@ function parseEnvelope(value: string): CiphertextEnvelope {
 }
 
 function toBase64Url(bytes: Uint8Array): string {
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64url");
+  }
   let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
 function fromBase64Url(value: string): Uint8Array<ArrayBuffer> {
+  if (typeof Buffer !== "undefined") {
+    const buf = Buffer.from(value, "base64url");
+    return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+  }
   const normalized = value.replaceAll("-", "+").replaceAll("_", "/");
   const binary = atob(normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "="));
   const bytes = new Uint8Array(binary.length);
