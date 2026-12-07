@@ -156,13 +156,16 @@ export function renderScreen(data: Record<string, unknown>, options: { width?: n
     const i = record(data.item); lines.push(`${text(i.name)} · ${text(i.type)} · #${i.id}`);
     // Epoch twins of the ISO fields are for machines reading --json, not for this screen.
     for (const [k, v] of Object.entries(i)) if (!["id", "name", "type", "files", "completion", "available", "availability_reason"].includes(k) && !k.endsWith("_at") && typeof v !== "object") lines.push(`${k.replaceAll("_", " ")}: ${moment(v, now)}`);
+    const feedback = record(i.feedback);
+    if (feedback.comments && !i.feedback_comments) lines.push(`feedback comments: ${text(feedback.comments)}`);
     for (const a of array(i.attempts)) lines.push(`Attempt ${a.number} · #${a.id}  ${[a.status, a.marks, a.grade, a.completed].map(text).filter(Boolean).join("  ·  ")}`);
-    for (const c of array(i.criteria)) lines.push(`${text(c.name)}  ${[c.score, c.level, c.remark].map(text).filter(Boolean).join("  ·  ")}`);
+    const criteriaRows = array(i.criteria).length ? array(i.criteria) : array(feedback.criteria);
+    for (const c of criteriaRows) lines.push(`${text(c.name)}  ${[c.score, c.level, c.remark].map(text).filter(Boolean).join("  ·  ")}`);
     const submitted = record(i.submission);
     if (submitted.text) lines.push("", "Submitted text", text(submitted.text));
+    for (const l of array(submitted.links)) lines.push(`Submitted link  ${text(l.text)}  ${text(l.url)}`);
     for (const f of array(submitted.files)) lines.push(`Submitted file  ${text(f.name)}  ${text(f.url)}`);
     for (const c of array(submitted.comments)) lines.push(`Comment  ${text(c.author)}${c.time ? ` · ${text(c.time)}` : ""}: ${text(c.text)}`);
-    const feedback = record(i.feedback);
     const feedbackFiles = array(feedback.files);
     const feedbackUrls = new Set(feedbackFiles.map(file => file.url));
     for (const f of array(i.files).filter(file => !feedbackUrls.has(file.url))) lines.push(`File  ${text(f.name)}  ${text(f.url)}`);
@@ -171,7 +174,7 @@ export function renderScreen(data: Record<string, unknown>, options: { width?: n
     if (i.available === false) lines.push(`Unavailable: ${text(i.availability_reason)}`);
     if (i.completion !== undefined) lines.push(`Complete: ${Number(i.completion) > 0 ? "yes" : "no"}`);
     if (data.threads) rows(array(data.threads), "Threads");
-    next = array(i.files).length ? [`moodle dl ${i.id}`] : [];
+    next = array(i.files).length || feedbackFiles.length ? [`moodle dl ${i.id}`] : [];
   } else if (data.attempt) {
     const a = record(data.attempt); lines.push(`Attempt #${a.id} · ${[a.status, a.marks, a.grade].map(text).filter(Boolean).join(" · ")}`);
     for (const q of array(a.questions)) {

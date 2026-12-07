@@ -24,7 +24,7 @@ function describeCommand(command: Command, noun?: string): CommandDescription {
     aliases: command.aliases(),
     description: command.description(),
     positionals: command.registeredArguments.map(describeArgument),
-    options: command.options.map(describeOption),
+    options: command.options.filter((option) => !option.hidden).map(describeOption),
     mutating: isMutating(command),
     commands: command.commands
       .filter((child) => child.name() !== "help")

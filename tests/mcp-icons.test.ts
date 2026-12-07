@@ -28,7 +28,7 @@ function expectInertSvg(icon: McpIcon): void {
 }
 
 describe("MCP icons", () => {
-  it("identifies the server with an SVG and a PNG icon in every handshake", async () => {
+  it("identifies the server with a compact inert SVG icon in every handshake", async () => {
     const server = createMoodleMcpServer({} as MoodleGateway);
     const discover = await server.handle({ jsonrpc: "2.0", id: 1, method: "server/discover", params: { _meta: modernMeta } });
     const initialize = await server.handle({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: LEGACY_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: "vitest", version: "1.0.0" } } });
@@ -36,28 +36,20 @@ describe("MCP icons", () => {
     for (const response of [discover, initialize]) {
       const info = (response as { result: { serverInfo: { title: string; icons: McpIcon[] } } }).result.serverInfo;
       expect(info.title).toBe("Moodle");
-      const [svg, png] = info.icons;
-      expectInertSvg(svg!);
-      expect(png).toMatchObject({ mimeType: "image/png", sizes: ["128x128"] });
-      expect([...decode(png!).subarray(0, 8)]).toEqual(PNG_MAGIC);
+      expect(info.icons).toHaveLength(1);
+      expectInertSvg(info.icons[0]!);
+      expect(JSON.stringify(info.icons).length).toBeLessThan(600);
     }
   });
 
-  it("gives every listed tool its own icon and keeps them small", async () => {
+  it("omits per-tool inline base64 icons from tools/list to keep handshakes compact", async () => {
     const server = createMoodleMcpServer({ submitAssignment: vi.fn() } as unknown as MoodleGateway);
     const response = await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/list", params: { _meta: modernMeta } });
-    const tools = (response as { result: { tools: Array<{ name: string; icons: McpIcon[] }> } }).result.tools;
+    const tools = (response as { result: { tools: Array<{ name: string; icons?: McpIcon[] }> } }).result.tools;
 
     expect(tools.map((tool) => tool.name)).toEqual(TOOL_CATALOG.map((tool) => tool.name));
-    for (const tool of tools) {
-      expect(tool.icons).toHaveLength(2);
-      expectInertSvg(tool.icons[0]!);
-      expect(tool.icons[1]).toMatchObject({ mimeType: "image/png", sizes: ["48x48"] });
-      expect([...decode(tool.icons[1]!).subarray(0, 8)]).toEqual(PNG_MAGIC);
-    }
-    expect(new Set(tools.map((tool) => tool.icons[0]!.src)).size).toBe(tools.length);
-    // Every tools/list carries both icon formats.
-    expect(JSON.stringify(tools.map((tool) => tool.icons)).length).toBeLessThan(20000);
+    expect(tools.every((tool) => tool.icons === undefined)).toBe(true);
+    expect(JSON.stringify(tools).length).toBeLessThan(12000);
   });
 
   it("serves the brand mark as a public favicon from the Worker", async () => {

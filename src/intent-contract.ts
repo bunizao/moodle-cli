@@ -18,7 +18,7 @@ function buildShared() {
   const criterion = z.object({ name: s, level: s, score: s, remark: s });
   const attemptSummary = { id, status: s, started: s, completed: s, duration: s, marks: s, grade: s };
   const question = z.object({ number: id, type: s, state: s, mark: s, text: s, response: s, correct: s, feedback: s });
-  const activitySchema = z.object({ ...activityFields, ...fields(["url", "target_url", "section", "unit_code", "description", "submission_status", "grading_status", "grade", "graded_on", "graded_by", "feedback_comments", "due_pretty", "opens_pretty", "closes_pretty", "attempts_allowed", "time_limit", "availability", "time_remaining", "content_text"]), due_at: z.union([z.string(), z.number()]).optional(), extension_due: s, cutoff: s, cutoff_at: s, submission_state: z.enum(["new", "draft", "submitted"]).optional(), submission: z.object({ text: s, text_html: s, files: z.array(file).optional(), comments: z.array(z.object({ author: s, text: s, time: s })).optional() }).optional(), feedback: z.object({ comments: s, files: z.array(file).optional(), criteria: z.array(criterion).optional() }).optional(), limits: z.object({ max_bytes: n, max_files: n, accepted_types: z.array(z.string()).optional() }).optional(), criteria: z.array(criterion).optional(), attempts: z.array(z.object({ ...attemptSummary, number: id })).optional(), files: z.array(file).optional(), media: z.array(z.object({ id: s, title: z.string(), url: z.string(), captions: z.array(z.object({ url: z.string(), language: s })).optional() })).optional() });
+  const activitySchema = z.object({ ...activityFields, ...fields(["url", "target_url", "section", "unit_code", "description", "submission_status", "grading_status", "grade", "graded_on", "graded_by", "feedback_comments", "due_pretty", "opens_pretty", "closes_pretty", "attempts_allowed", "time_limit", "availability", "time_remaining", "content_text"]), content_truncated: z.boolean().optional(), content_total_chars: n, content_offset: n, due_at: z.union([z.string(), z.number()]).optional(), extension_due: s, cutoff: s, cutoff_at: s, submission_state: z.enum(["new", "draft", "submitted"]).optional(), submission: z.object({ text: s, text_html: s, links: z.array(z.object({ text: s, url: s })).optional(), files: z.array(file).optional(), comments: z.array(z.object({ author: s, text: s, time: s })).optional() }).optional(), feedback: z.object({ comments: s, files: z.array(file).optional(), criteria: z.array(criterion).optional() }).optional(), limits: z.object({ max_bytes: n, max_files: n, accepted_types: z.array(z.string()).optional() }).optional(), criteria: z.array(criterion).optional(), attempts: z.array(z.object({ ...attemptSummary, number: id })).optional(), files: z.array(file).optional(), media: z.array(z.object({ id: s, title: z.string(), url: z.string(), captions: z.array(z.object({ url: z.string(), language: s })).optional() })).optional() });
   const sectionSchema = z.object({ id, name: s, activity_count: id, hidden: z.boolean().optional(), positional: z.boolean().optional(), activities: z.array(activityListSchema).optional() });
   const current = z.object({ id, name: s });
   const unitSchema = z.object({ id, code: s, name: s, start: s, end: s, start_at: n, end_at: n, hidden: z.boolean().optional(), current_section: current.optional() });
@@ -84,15 +84,15 @@ const schemaBuilders = {
     output: () => { const { list, unitSchema } = getShared(); return list("units", unitSchema); },
   },
   unit: {
-    input: () => { const { input, ref } = getShared(); return input({ unit: ref, section: ref.optional() }); },
-    output: () => { const { id, unitSchema, sectionSchema } = getShared(); return z.object({ unit: unitSchema, sections: z.array(sectionSchema).optional(), total: id }); },
+    input: () => { const { input, ref } = getShared(); return input({ unit: ref, section: ref.optional(), limit: z.number().int().min(1).max(200).optional(), offset: z.number().int().nonnegative().default(0) }); },
+    output: () => { const { id, n, unitSchema, sectionSchema } = getShared(); return z.object({ unit: unitSchema, sections: z.array(sectionSchema).optional(), total: id, offset: n, has_more: z.boolean().optional() }); },
   },
   find: {
     input: () => { const { input, ref, limit } = getShared(); return input({ query: z.string().trim().min(1), unit: ref.optional(), types: z.array(z.string()).optional(), limit }); },
     output: () => { const { list, activityListSchema } = getShared(); return list("results", activityListSchema); },
   },
   item: {
-    input: () => { const { input, ref } = getShared(); return input({ ref }); },
+    input: () => { const { input, ref } = getShared(); return input({ ref, max_chars: z.number().int().min(200).max(100000).optional(), offset: z.number().int().nonnegative().default(0) }); },
     output: () => { const { id, s, n, activitySchema: realActivity } = getShared(); return z.object({ item: realActivity, threads: z.array(z.object({ id, name: s })).optional(), total: n }); },
   },
   attempt: {
@@ -121,7 +121,7 @@ const schemaBuilders = {
   },
   file: {
     input: () => { const { input, ref } = getShared(); return input({ ref }); },
-    output: () => { const { id } = getShared(); return z.object({ file: z.object({ name: z.string(), mime_type: z.string(), bytes: id, uri: z.string() }) }); },
+    output: () => { const { id, s } = getShared(); return z.object({ file: z.object({ name: z.string(), mime_type: z.string(), bytes: id, uri: z.string(), truncated: z.boolean().optional(), returned_chars: id.optional(), total_chars: id.optional(), omitted_blob: z.boolean().optional(), hint: s }) }); },
   },
   messages: {
     input: () => { const { input, limit } = getShared(); return input({ limit, offset: z.number().int().nonnegative().default(0) }); },
@@ -132,8 +132,8 @@ const schemaBuilders = {
     output: () => { const { id, messageMember, conversationMessage } = getShared(); return z.object({ conversation: z.object({ id, members: z.array(messageMember).optional(), messages: z.array(conversationMessage).optional(), offset: id }), timezone: z.string() }); },
   },
   calendar: {
-    input: () => { const { input, ref } = getShared(); return input({ days: z.number().int().min(1).max(365).default(14), unit: ref.optional() }); },
-    output: () => { const { list, calendarEvent } = getShared(); return list("events", calendarEvent).extend({ timezone: z.string() }); },
+    input: () => { const { input, ref, limit } = getShared(); return input({ days: z.number().int().min(1).max(365).default(14), unit: ref.optional(), limit: limit.default(50), offset: z.number().int().nonnegative().default(0) }); },
+    output: () => { const { list, n, calendarEvent } = getShared(); return list("events", calendarEvent).extend({ timezone: z.string(), offset: n, has_more: z.boolean().optional() }); },
   },
 };
 

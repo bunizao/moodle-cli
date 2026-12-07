@@ -1,4 +1,5 @@
-import { activityRow, itemRow, postRow, stripEmpty } from "./results.js";
+import { activityRow, compactFileEntry, itemRow, postRow, stripEmpty } from "./results.js";
+import { projectFields } from "./fields.js";
 import { mkdir, readFile, rm, readdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { CACHE_DIR_NAME, CONFIG_DIR_NAME, ENV_MOODLE_BASE_URL, ENV_MOODLE_URL, MOODLE_SESSION_COOKIE_PREFIX } from "./constants.js";
@@ -289,8 +290,8 @@ export function buildProgram(io: CliIO = {}): Command {
       const text = format === "table"
         ? `${human}${!hints || human.includes("Try  ") ? "" : `\n\n${tryLines(["moodle due", "moodle courses", "moodle --help"])}`}\n`
         : format === "json"
-          ? render(data, { format, fields: parseFields(data, merged.fields), pretty: Boolean(merged.pretty) })
-          : render(data, { format, fields: parseFields(data, merged.fields) });
+          ? render(projectFields(data, merged.fields), { format, pretty: Boolean(merged.pretty) })
+          : render(projectFields(data, merged.fields), { format });
       if (io.stdout && !merged.output) {
         write(text);
       } else {
@@ -415,7 +416,7 @@ export function buildProgram(io: CliIO = {}): Command {
       const limit = Number(program.opts().limit ?? 20);
       const { intentContracts } = await import("./intent-contract.js");
       const result = intentContracts.find.output.parse(stripEmpty({
-        results: rows.slice(0, limit).map(({ activity, ...row }) => ({ ...row, files: activity?.file_entries })),
+        results: rows.slice(0, limit).map(({ activity, ...row }) => ({ ...row, files: activity?.file_entries?.map(compactFileEntry) })),
         total: rows.length,
       })) as Record<string, unknown>;
       return runtime.output(result, () => screen(result, merged, "find"), merged);
@@ -804,9 +805,11 @@ export function buildProgram(io: CliIO = {}): Command {
   addOutputOptions(program.command("calendar").description(humanDescription("calendar")))
     .option("--days <number>", "Events within the next N days (1–365).", parsePositiveInt, 14)
     .option("--unit <unit>", "Only events for this unit.")
+    .option("--limit <number>", "Maximum returned events.", parsePositiveInt, 50)
+    .option("--offset <number>", "Skip the first N events.", parseNonNegativeInt, 0)
     .option("--ics", "Export an iCalendar file to stdout or --output.")
-    .action(async (options: OutputCommandOptions & { days: number; unit?: string; ics?: boolean }) => {
-      if (!options.ics) return execute("calendar", { days: count("days", options.days), unit: options.unit }, options);
+    .action(async (options: OutputCommandOptions & { days: number; unit?: string; limit: number; offset: number; ics?: boolean }) => {
+      if (!options.ics) return execute("calendar", { days: count("days", options.days), unit: options.unit, limit: count("limit", options.limit), offset: options.offset }, options);
       const merged = { ...program.opts(), ...options };
       if (merged.json || merged.yaml || merged.fields) throw new UsageError("Use --ics separately from structured output options.");
       const client = await runtime.getClient();
@@ -1712,26 +1715,6 @@ function errorOutputFormat(args: string[], stdout: CliIO["stdout"]): OutputForma
   } catch {
     return "json";
   }
-}
-
-function parseFields(data: unknown, value?: string): string[] | undefined {
-  const fields = value?.split(",").map((field) => field.trim()).filter(Boolean);
-  if (value !== undefined && !fields?.length) {
-    throw new UsageError("--fields must include at least one field.");
-  }
-  if (fields?.length) {
-    const values = Array.isArray(data) ? data : [data];
-    const sample = values.find((item) => item && typeof item === "object" && !Array.isArray(item)) as Record<string, unknown> | undefined;
-    if (!sample) {
-      throw new UsageError("--fields can only be used with object or object-array output.");
-    }
-    const valid = Object.keys(sample);
-    const invalid = fields.find((field) => !valid.includes(field));
-    if (invalid) {
-      throw new UsageError(`Unknown field '${invalid}'. Valid fields: ${valid.join(", ")}`);
-    }
-  }
-  return fields;
 }
 
 // A person who typed `moodle activities` is shown their units rather than a usage error.

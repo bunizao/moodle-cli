@@ -192,7 +192,7 @@ describe("Moodle MCP server", () => {
     ["resource", [{ name: "slides.pdf", url: "https://moodle.example.edu/pluginfile.php/slides.pdf", requires_authentication: true }]],
     ["folder", [
       { name: "chapter-1.pdf", url: "https://moodle.example.edu/pluginfile.php/chapter-1.pdf", requires_authentication: true },
-      { name: "chapter-2.pdf", url: "https://moodle.example.edu/pluginfile.php/chapter-2.pdf", requires_authentication: true },
+      { name: "chapter-2.pdf", url: "https://moodle.example.edu/pluginfile.php/chapter-2.pdf", requires_authentication: false },
     ]],
   ])("returns %s file entries through the existing get_activity tool", async (type, fileEntries) => {
     const server = createMoodleMcpServer({
@@ -206,10 +206,13 @@ describe("Moodle MCP server", () => {
       params: modernParams({ name: "get_activity", arguments: { activityId: 501 } }),
     });
 
+    const expectedFiles = fileEntries.map(({ requires_authentication, ...rest }) =>
+      requires_authentication === false ? { ...rest, requires_authentication: false } : rest,
+    );
     expect(response).toMatchObject({
       result: {
         structuredContent: {
-          item: { type, files: fileEntries },
+          item: { type, files: expectedFiles },
         },
       },
     });

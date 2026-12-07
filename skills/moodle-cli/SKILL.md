@@ -15,17 +15,17 @@ Details live in two reference files: [setup, sign-in and the private MCP server]
 | --- | --- | --- | --- |
 | dashboard | `moodle` | `moodle:home` | unit or item |
 | deadlines | `moodle due [UNIT] --days 14` | `moodle:due` | item with activity_id |
-| unit names | `moodle courses` | `moodle:units` | unit with a name or id |
-| a unit or section | `moodle UNIT [SECTION]` | `moodle:unit` | item or file with activity id |
+| unit names | `moodle courses` | `moodle:units` | unit with name or id |
+| a unit or section | `moodle UNIT [SECTION]` | `moodle:unit` | item or file with id |
 | find slides or a task | `moodle find "QUERY" [UNIT]` | `moodle:find` | item or file with id |
-| submission or item detail | `moodle UNIT "TASK"` | `moodle:item` | file with a file id, or attempt with an attempt id |
+| submission or item detail | `moodle UNIT "TASK"` | `moodle:item` | file with id/URL, or attempt with id |
 | a quiz attempt | `moodle attempt ID` | `moodle:attempt` | item with quiz_id |
 | grades | `moodle grades [UNIT]` | `moodle:grades` | offset; item id |
 | announcements | `moodle news [UNIT]` | `moodle:news` | thread with discussion id |
-| discussion posts | `moodle threads show ID` | `moodle:thread` | increase offset while posts_total exceeds returned |
+| discussion posts | `moodle threads show ID` | `moodle:thread` | increase offset until posts_total |
 | forum post text | `moodle forums search "QUERY" --unit UNIT` | `moodle:search_forums` | thread with discussion_id |
-| upload assignment files | `moodle submit "UNIT TASK" FILE... [--final]` | `moodle:submit` | dry_run (default) only plans; show the plan to the person, then rerun with dry_run false; final submits for grading and cannot be undone; without a draft stage saving is the submission, so it is refused unless final is true |
-| download a file | `moodle dl "UNIT TASK" --to DIR` | `moodle:file` | read the returned image or resource |
+| upload assignment files | `moodle submit "UNIT TASK" FILE... [--final]` | `moodle:submit` | dry_run (default) only plans; confirm with user, then rerun dry_run false; final submits permanently; without a draft stage saving requires final true |
+| download a file | `moodle dl "UNIT TASK" --to DIR` | `moodle:file` | read content or download large binaries via moodle dl |
 | messages | `moodle messages list` | `moodle:messages` | conversation with id |
 | read a conversation | `moodle messages show ID` | `moodle:conversation` | increase offset for older messages |
 | calendar events | `moodle calendar --days 14` | `moodle:calendar` | item for an activity |

@@ -906,7 +906,7 @@ export function readableToolResult(result: unknown): Record<string, unknown> {
       const text = result.content.filter((block) => isRecord(block) && block.type === "text")
         .map((block) => block.text).join("\n");
       const parsed: unknown = JSON.parse(text);
-      if (isRecord(parsed) && isDeepStrictEqual(parsed, result.structuredContent)) return parsed;
+      if (isRecord(parsed) && (result.structuredContent === undefined || isDeepStrictEqual(parsed, result.structuredContent))) return parsed;
     } catch {
       // A summary-only response cannot support a text-only client's next call.
     }
