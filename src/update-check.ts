@@ -64,8 +64,11 @@ function refreshDue(cache: UpdateCache, now: number): boolean {
 // Coverage prints the version itself.
 const QUIET_COMMANDS = new Set(["update", "dev", "completion", "commands", "skills", "mcp", "doctor", "coverage"]);
 
+const SKIP_FLAGS = new Set(["--version", "-V", "--help", "-h"]);
+
 export function startupCheckApplies(args: readonly string[], env: NodeJS.ProcessEnv = process.env): boolean {
   if (env[ENV_NO_UPDATE_CHECK] || env.CI) return false;
+  if (args.some((arg) => SKIP_FLAGS.has(arg))) return false;
   const first = args.find((arg) => !arg.startsWith("-"));
   return first === undefined || !QUIET_COMMANDS.has(first);
 }
@@ -77,6 +80,8 @@ export interface UpdateOffer {
   /** Set when a screen already showed the offer, so the closing notice stays quiet. */
   shown: boolean;
 }
+
+const offerCaches = new WeakMap<UpdateOffer, UpdateCache>();
 
 /**
  * The newer release the cache already knows of. A stale cache is refreshed in a
@@ -90,7 +95,9 @@ export async function updateOffer(args: readonly string[], options: UpdateCheckO
   if (refreshDue(cache, now)) spawnRefresh(env);
   if (!isNewerVersion(cache.latest, VERSION)) return undefined;
   const hint = selfCommand().args.length ? updateHint(VERSION, cache.latest!) : standaloneUpdateHint(VERSION, cache.latest!);
-  return { current: VERSION, latest: cache.latest!, hint, shown: false };
+  const offer: UpdateOffer = { current: VERSION, latest: cache.latest!, hint, shown: false };
+  offerCaches.set(offer, cache);
+  return offer;
 }
 
 /**
@@ -100,10 +107,12 @@ export async function updateOffer(args: readonly string[], options: UpdateCheckO
 export async function updateNotice(offer: UpdateOffer | undefined, stderr: { write(chunk: string): unknown }, options: UpdateCheckOptions = {}): Promise<void> {
   if (!offer || offer.shown) return;
   const now = (options.now ?? Date.now)();
-  const cache = await readUpdateCache(options.homeDir);
+  const cache = offerCaches.get(offer) ?? await readUpdateCache(options.homeDir);
   if (now - (cache.notified_at ?? 0) < UPDATE_CHECK_TTL_MS) return;
   stderr.write(`\n${offer.hint}\n`);
-  await writeUpdateCache({ ...cache, notified_at: now }, options.homeDir);
+  const updated = { ...cache, notified_at: now };
+  offerCaches.set(offer, updated);
+  await writeUpdateCache(updated, options.homeDir);
 }
 
 function spawnRefresh(env: NodeJS.ProcessEnv): void {

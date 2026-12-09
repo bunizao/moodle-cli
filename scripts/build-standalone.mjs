@@ -9,7 +9,7 @@ export async function buildStandalone(outfile, target, verifyAssetsDirectory) {
     await writeFile(entry, [
       `import worker from ${JSON.stringify(resolve("dist/worker/worker.js"))} with { type: "file" };`,
       `import recovery from ${JSON.stringify(resolve("dist/worker/recovery.js"))} with { type: "file" };`,
-      `import { runCli } from ${JSON.stringify(resolve("src/cli.ts"))};`,
+      `import { runCli } from ${JSON.stringify(resolve("src/cli-entry.ts"))};`,
       `process.env.MOODLE_BUNDLED_WORKER = worker;`,
       `process.env.MOODLE_BUNDLED_RECOVERY = recovery;`,
       ...(verifyAssetsDirectory ? [

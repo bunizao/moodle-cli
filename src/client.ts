@@ -7,9 +7,11 @@ import {
 } from "./moodle-client-core.js";
 import { isLoginRequiredError, MoodleAPIError, NotFoundError, UsageError } from "./errors.js";
 import type { SubmissionReceipt } from "./moodle-assign-core.js";
-import { readSubmissionFiles, readSubmissionText, type SubmitLocalFilesRequest } from "./submit.js";
+import type { SubmitLocalFilesRequest } from "./submit.js";
 import type { PageContext } from "./models.js";
+import { createFileReadCache, type FileReadCache } from "./read-cache.js";
 import {
+  COURSES_CACHE_TTL_MS,
   readCachedSession,
   writeCachedSession,
   type SessionCacheOptions,
@@ -33,15 +35,35 @@ const NODE_ERROR_ADAPTER: MoodleClientErrorAdapter = {
 };
 
 export class MoodleClient extends MoodleClientCore {
-  constructor(baseUrl: string, options: MoodleClientCoreOptions | string) {
-    const resolvedOptions: MoodleClientCoreOptions = typeof options === "string"
+  private readonly fileReadCache?: FileReadCache;
+  private readonly flushSessionCache?: () => Promise<void>;
+
+  constructor(
+    baseUrl: string,
+    options: (MoodleClientCoreOptions & { fileReadCache?: FileReadCache; flushSessionCache?: () => Promise<void> }) | string,
+  ) {
+    const resolvedOptions: MoodleClientCoreOptions & { fileReadCache?: FileReadCache; flushSessionCache?: () => Promise<void> } = typeof options === "string"
       ? { cookie: { name: "MoodleSession", value: options } }
       : options;
     super(baseUrl, { ...resolvedOptions, errorAdapter: NODE_ERROR_ADAPTER });
+    this.fileReadCache = resolvedOptions.fileReadCache;
+    this.flushSessionCache = resolvedOptions.flushSessionCache;
+  }
+
+  readCacheHits(): number {
+    return this.fileReadCache?.hits ?? 0;
+  }
+
+  async flushReadCache(): Promise<void> {
+    await Promise.all([
+      this.fileReadCache?.flush(),
+      this.flushSessionCache?.(),
+    ]);
   }
 
   /** Reads local files, then uploads them into the assignment. Only the Node client has a filesystem. */
   async submitAssignmentFiles(request: SubmitLocalFilesRequest): Promise<SubmissionReceipt> {
+    const { readSubmissionFiles, readSubmissionText } = await import("./submit.js");
     const { files, cwd, text, textFile, ...rest } = request;
     return this.submitAssignment({ ...rest, text: await readSubmissionText({ text, textFile, cwd }), files: await readSubmissionFiles(files, cwd) });
   }
@@ -49,7 +71,7 @@ export class MoodleClient extends MoodleClientCore {
 
 export async function createMoodleClient(
   baseUrl: string,
-  options: AuthOptions & SessionCacheOptions & { noCache?: boolean; fetchImpl?: typeof fetch } = {},
+  options: AuthOptions & SessionCacheOptions & { noCache?: boolean; fresh?: boolean; enableReadCache?: boolean; fetchImpl?: typeof fetch } = {},
 ): Promise<MoodleClient> {
   const cacheOptions: SessionCacheOptions = {
     homeDir: options.homeDir,
@@ -61,10 +83,29 @@ export async function createMoodleClient(
   const authOptions = { ...options, fetch: options.fetch ?? options.fetchImpl };
   const persistence = persistenceCallbacks(baseUrl, cacheOptions);
   const onLoginRequired = async () => authToClientSession(await getAuthenticatedSession(baseUrl, authOptions));
+  const now = (options.now ?? Date.now)();
+  const env = options.env ?? process.env;
+  const cacheEligible = options.enableReadCache ?? (!options.fetchImpl || options.homeDir !== undefined);
+  const disableCacheIO = Boolean(options.noCache) || env.MOODLE_NO_CACHE === "1";
+  const skipCachedReads = disableCacheIO || Boolean(options.fresh);
+  const fileReadCache = cacheEligible
+    ? createFileReadCache({
+        homeDir: options.homeDir,
+        origin: baseUrl,
+        now: options.now,
+        skipReads: skipCachedReads,
+        skipWrites: disableCacheIO,
+      })
+    : undefined;
 
   if (!options.noCache) {
     const cached = await readCachedSession(baseUrl, cacheOptions);
     if (cached) {
+      const freshCourses = !skipCachedReads && cached.coursesCache
+        && now >= cached.coursesCache.at
+        && now - cached.coursesCache.at <= COURSES_CACHE_TTL_MS
+        ? cached.coursesCache
+        : undefined;
       return new MoodleClient(baseUrl, {
         fetchImpl: options.fetchImpl,
         cookie: { name: cached.cookieName, value: cached.cookieValue },
@@ -72,6 +113,9 @@ export async function createMoodleClient(
         userid: cached.userid,
         userInfo: cached.user,
         unavailable: cached.unavailable,
+        ...(!skipCachedReads && cached.siteLabels ? { siteLabels: cached.siteLabels } : {}),
+        ...(freshCourses ? { coursesCache: freshCourses } : {}),
+        ...(fileReadCache ? { readCache: fileReadCache, fileReadCache } : {}),
         ...persistence,
         onLoginRequired,
       });
@@ -83,13 +127,16 @@ export async function createMoodleClient(
   // Read it before signing in, because sign-in overwrites the cache file.
   const stale = options.noCache ? null : await readCachedSession(baseUrl, { ...cacheOptions, allowExpired: true }).catch(() => null);
   const session = authToClientSession(await getAuthenticatedSession(baseUrl, authOptions));
+  const sameUser = stale?.userid === session.pageContext.user_info.userid;
   return new MoodleClient(baseUrl, {
     fetchImpl: options.fetchImpl,
     cookie: session.cookie,
-    pageContext: stale?.user && stale.userid === session.pageContext.user_info.userid
+    pageContext: stale?.user && sameUser
       ? { ...session.pageContext, user_info: stale.user }
       : session.pageContext,
     unavailable: stale?.unavailable,
+    ...(!skipCachedReads && sameUser && stale?.siteLabels ? { siteLabels: stale.siteLabels } : {}),
+    ...(fileReadCache ? { readCache: fileReadCache, fileReadCache } : {}),
     ...persistence,
     onLoginRequired,
   });
@@ -98,22 +145,40 @@ export async function createMoodleClient(
 function persistenceCallbacks(
   baseUrl: string,
   options: SessionCacheOptions,
-): Pick<MoodleClientCoreOptions, "clearSessionCache" | "writeSessionCache"> {
+): Pick<MoodleClientCoreOptions, "clearSessionCache" | "writeSessionCache"> & { flushSessionCache: () => Promise<void> } {
+  // Serialize read-modify-write updates to session.json so concurrent writes
+  // (e.g. fetchSiteInfo + getCourses during --fresh) cannot clobber each other.
+  let queue: Promise<void> = Promise.resolve();
+  const enqueue = (task: () => Promise<void>): Promise<void> => {
+    const next = queue.then(task, task);
+    queue = next.catch(() => {});
+    return next;
+  };
   return {
-    clearSessionCache: async () => {
+    clearSessionCache: () => enqueue(async () => {
       const cached = await readCachedSession(baseUrl, { ...options, allowExpired: true });
       if (cached) await writeCachedSession({ ...cached, cookieInvalidated: true }, options);
-    },
-    writeSessionCache: async (session) => {
+    }),
+    writeSessionCache: (session) => enqueue(async () => {
       const previous = await readCachedSession(baseUrl, { ...options, allowExpired: true });
+      const sameUser = previous?.userid === session.userid;
       await writeCachedSession({
         ...session,
         // Client snapshots contain cookie state only. Keep renewal credentials
         // for the same account without carrying them across an account switch.
-        ...(previous?.userid === session.userid ? { mobileToken: previous.mobileToken } : {}),
+        ...(sameUser && previous?.mobileToken ? { mobileToken: previous.mobileToken } : {}),
+        ...(session.siteLabels ? { siteLabels: session.siteLabels } : sameUser && previous?.siteLabels ? { siteLabels: previous.siteLabels } : {}),
+        ...(session.coursesCache ? { coursesCache: session.coursesCache } : sameUser && previous?.coursesCache ? { coursesCache: previous.coursesCache } : {}),
         mobileServiceEnabled: previous?.mobileServiceEnabled,
         savedAt: (options.now ?? Date.now)(),
       }, options);
+    }),
+    flushSessionCache: async () => {
+      let current: Promise<void>;
+      do {
+        current = queue;
+        await current;
+      } while (queue !== current);
     },
   };
 }

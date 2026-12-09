@@ -1,4 +1,5 @@
 import { accessSync, constants, realpathSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { delimiter, join } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -32,7 +33,18 @@ export function selfCommand(argv: readonly string[] = process.argv, execPath = p
   return standalone ? { command: execPath, args: [] } : { command: execPath, args: [script] };
 }
 export function runtimeSupportsCookies(command = process.execPath): boolean {
-  if (command === process.execPath && process.versions.bun) return true;
+  if (command === process.execPath) {
+    if (process.versions.bun) return true;
+    if (!isBuiltin("node:sqlite")) return false;
+    const getBuiltin = (process as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule;
+    if (typeof getBuiltin === "function") {
+      try {
+        return Boolean(getBuiltin("node:sqlite"));
+      } catch {
+        return false;
+      }
+    }
+  }
   return spawnSync(command, ["-e", 'if (!process.versions.bun) require("node:sqlite")'], { stdio: "ignore", timeout: 5000 }).status === 0;
 }
 export function runtimeCommand(command?: string, args?: readonly string[]): SelfCommand {

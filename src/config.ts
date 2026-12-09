@@ -5,11 +5,10 @@ import type { Writable } from "node:stream";
 import { createUi, isAgentEnvironment, type Ui } from "@bunizao/cli-kit";
 
 import { showWordmark } from "./wordmark.js";
-import YAML from "yaml";
 import { CONFIG_DIR_NAME, CONFIG_FILENAME, ENV_MOODLE_BASE_URL, ENV_MOODLE_CONFIG, ENV_MOODLE_URL } from "./constants.js";
 import { ConfigError } from "./errors.js";
 import { writeFileAtomic } from "./atomic-write.js";
-import { discoverSite, parseSiteInput, type DiscoveredSite } from "./site-discovery.js";
+import type { DiscoveredSite } from "./site-discovery.js";
 import { sameSiteRoot } from "./site-root.js";
 
 export interface MoodleConfig extends Record<string, unknown> {
@@ -103,6 +102,7 @@ export async function loadConfig(options: ConfigOptions = {}): Promise<MoodleCon
 }
 
 export async function promptForBaseUrl(options: ConfigOptions = {}): Promise<string> {
+  const { discoverSite, parseSiteInput } = await import("./site-discovery.js");
   // An injected prompt (tests) means plain lines; a real terminal gets the guided setup.
   const ui = createUi({ input: process.stdin, output: (options.stderr ?? process.stderr) as Writable, ...(options.prompt ? { interactive: false } : {}) });
   const prompt = options.prompt ?? defaultPrompt(ui);
@@ -207,6 +207,7 @@ export type SiteCorrection =
  * Called after a failure, so a working setup never pays for the extra requests.
  */
 export async function correctBaseUrl(baseUrl: string, options: ConfigOptions = {}): Promise<SiteCorrection | null> {
+  const { discoverSite } = await import("./site-discovery.js");
   const result = await discoverSite(baseUrl, { fetch: options.fetch }).catch(() => null);
   // Only an error status counts: a page that loads but lacks Moodle's markers may still be
   // a customised Moodle, and its sign-in hints are worth more than a guess.
@@ -261,15 +262,74 @@ async function readConfigFile(path: string, options: ConfigOptions): Promise<Rec
     throw error;
   }
 
-  const parsed = YAML.parse(raw) ?? {};
+  const simple = parseSimpleYaml(raw);
+  const parsed = simple ?? (await import("yaml")).default.parse(raw) ?? {};
   if (!isRecord(parsed)) {
     throw new ConfigError(`${path} must contain a YAML object.`);
   }
   return parsed;
 }
 
+/**
+ * Fast-path parser for flat `key: value` config files (~44 ms faster than loading `yaml`).
+ * Returns null for empty/comment-only files, nested mappings, sequences, anchors, tags,
+ * YAML 1.2 typed literals, or anything non-trivial so `yaml` handles exact semantics/errors.
+ */
+function parseSimpleYaml(raw: string): Record<string, unknown> | null {
+  const result: Record<string, unknown> = {};
+  let entryCount = 0;
+  for (const rawLine of raw.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (/^[\s\-{[\]|>&*!?%]|^(?:---|\.\.\.)/u.test(rawLine)) return null;
+    const match = /^([A-Za-z_][A-Za-z0-9_.-]*):[ \t]+(.+)$/u.exec(rawLine);
+    if (!match) return null;
+    const [, key, rest] = match;
+    if (
+      key === "__proto__"
+      || key === "constructor"
+      || key === "prototype"
+      || /^(?:true|false|null|yes|no|on|off|y|n|~|\.(?:nan|inf))$/iu.test(key)
+    ) {
+      return null;
+    }
+    if (Object.hasOwn(result, key)) return null;
+    const val = rest.trim();
+    if (!val || /^[[\]{}|>&*!?@`]/u.test(val)) return null;
+    if (val.startsWith('"')) {
+      if (val.length < 2 || !val.endsWith('"')) return null;
+      try {
+        const parsed: unknown = JSON.parse(val);
+        if (typeof parsed !== "string") return null;
+        result[key] = parsed;
+      } catch {
+        return null;
+      }
+      entryCount += 1;
+      continue;
+    }
+    if (val.startsWith("'")) {
+      if (val.length < 2 || !val.endsWith("'") || val.slice(1, -1).includes("'")) return null;
+      result[key] = val.slice(1, -1);
+      entryCount += 1;
+      continue;
+    }
+    if (val.includes("#") || val.includes(": ") || val.includes("'") || val.includes('"') || val.includes("!!")) return null;
+    if (val === "true") result[key] = true;
+    else if (val === "false") result[key] = false;
+    else if (val === "null" || val === "~") result[key] = null;
+    else if (/^(?:true|false|null|yes|no|on|off|y|n)$/iu.test(val)) return null;
+    else if (/^[+-]?(?:0[xXoObB]|(?:\d+\.?\d*|\.\d+)[eE]|\.[0-9]|\.(?:inf|nan)|0\d)/iu.test(val)) return null;
+    else if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/u.test(val)) result[key] = Number(val);
+    else result[key] = val;
+    entryCount += 1;
+  }
+  return entryCount > 0 ? result : null;
+}
+
 async function saveConfigFile(path: string, config: Record<string, unknown>, options: ConfigOptions): Promise<void> {
   const fs = options.fs ?? nodeFs;
+  const YAML = (await import("yaml")).default;
   await fs.write(path, YAML.stringify(config, { sortMapEntries: true }));
 }
 
