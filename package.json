@@ -1,6 +1,6 @@
 {
   "name": "moodle-cli",
-  "version": "0.13.2",
+  "version": "0.14.0",
   "description": "Moodle for terminals and AI agents: deadlines, grades, files, feedback and quiz reviews from your browser session, plus a private MCP server on Cloudflare",
   "license": "MIT",
   "type": "module",
@@ -43,7 +43,7 @@
     "build:core": "tsup --config tsup.core.config.ts && tsc -p tsconfig.core.json && tsc -p tsconfig.sign-in.json"
   },
   "dependencies": {
-    "@bunizao/cli-kit": "^0.11.0",
+    "@bunizao/cli-kit": "^0.12.0",
     "@steipete/sweet-cookie": "^0.4.0",
     "commander": "^13.1.0",
     "node-html-parser": "^7.0.1",
@@ -53,7 +53,7 @@
   "devDependencies": {
     "@playwright/test": "^1.63.0",
     "@types/node": "^24.0.10",
-    "okta-auth-cli": "0.3.0",
+    "okta-auth-cli": "0.4.0",
     "tsup": "^8.5.0",
     "typescript": "^7.0.2",
     "vitest": "^5.0.0",

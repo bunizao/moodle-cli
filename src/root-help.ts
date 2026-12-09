@@ -37,9 +37,13 @@ export function renderRootHelp(color: boolean, terminal = color, width = 80): st
   const c = (text: string) => (color ? `\u001b[36m${text}\u001b[39m` : text);
 
   const cmd = (styledTerm: string, rawLen: number, desc: string) =>
-    `  ${styledTerm}${" ".repeat(CMD_TERM_WIDTH - rawLen + 2)}${wrapDesc(desc, width, CMD_INDENT)}`;
+    terminal
+      ? `  ${styledTerm}${" ".repeat(CMD_TERM_WIDTH - rawLen + 2)}${wrapDesc(desc, width, CMD_INDENT)}`
+      : `  ${styledTerm}  ${desc}`;
   const opt = (flag: string, desc: string) =>
-    `  ${c(flag)}${" ".repeat(OPT_TERM_WIDTH - flag.length + 2)}${desc}`;
+    terminal
+      ? `  ${c(flag)}${" ".repeat(OPT_TERM_WIDTH - flag.length + 2)}${desc}`
+      : `  ${c(flag)}  ${desc}`;
 
   const header = terminal
     ? [
