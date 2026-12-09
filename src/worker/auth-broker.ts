@@ -53,6 +53,7 @@ export class AuthBroker {
   private readonly adopt?: OwnerLoginOptions["adopt"];
   private readonly icon: () => Promise<string | undefined>;
   private pending: Promise<unknown> = Promise.resolve();
+  private verifiedOwnerCredential?: string;
 
   constructor(
     private readonly state: AuthBrokerStateLike,
@@ -77,10 +78,13 @@ export class AuthBroker {
   private async route(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const { router, owner } = this.router(this.issuer(url));
-    if (this.env.SESSION_SYNC_TOKEN_DIGEST) {
+    if (this.env.SESSION_SYNC_TOKEN_DIGEST && this.verifiedOwnerCredential !== this.env.SESSION_SYNC_TOKEN_DIGEST) {
       const previous = await this.state.storage.get<string>("oauth:owner-credential");
-      if (previous !== this.env.SESSION_SYNC_TOKEN_DIGEST) await router.revokeClients();
-      if (previous !== this.env.SESSION_SYNC_TOKEN_DIGEST) await this.state.storage.put("oauth:owner-credential", this.env.SESSION_SYNC_TOKEN_DIGEST);
+      if (previous !== this.env.SESSION_SYNC_TOKEN_DIGEST) {
+        await router.revokeClients();
+        await this.state.storage.put("oauth:owner-credential", this.env.SESSION_SYNC_TOKEN_DIGEST);
+      }
+      this.verifiedOwnerCredential = this.env.SESSION_SYNC_TOKEN_DIGEST;
     }
     if (url.pathname === "/internal/clients") {
       if (request.method === "GET") return Response.json({ clients: await router.listClients() });
@@ -167,7 +171,11 @@ export function createAuthBrokerApi(stub: AuthBrokerStubLike, issuer = "https://
       if (!response.ok) return null;
       const grant = await safeJson(response);
       return typeof grant?.clientId === "string" && typeof grant.scope === "string"
-        ? { clientId: grant.clientId, scope: grant.scope }
+        ? {
+          clientId: grant.clientId,
+          scope: grant.scope,
+          ...(typeof grant.expiresAt === "number" ? { expiresAt: grant.expiresAt } : {}),
+        }
         : null;
     },
     async createPairing() {

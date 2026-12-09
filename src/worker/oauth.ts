@@ -57,6 +57,7 @@ export interface OAuthRouterOptions {
 export interface AccessGrant {
   clientId: string;
   scope: string;
+  expiresAt?: number;
 }
 
 export interface PairingIssue {
@@ -626,7 +627,7 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
         return null;
       }
       if (record.resource !== resourceUrl || resource !== resourceUrl) return null;
-      return { clientId: record.clientId, scope: record.scope };
+      return { clientId: record.clientId, scope: record.scope, expiresAt: record.expiresAt };
     },
   };
 }

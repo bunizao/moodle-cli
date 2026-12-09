@@ -13,6 +13,8 @@ export interface SiteIconOptions {
 const MAX_HTML_BYTES = 512 * 1024;
 const MAX_ICON_BYTES = 128 * 1024;
 const FAILURE_TTL_MS = 5 * 60 * 1000;
+const PROBE_CONCURRENCY = 4;
+const DECODER = new TextDecoder();
 
 const cache = new Map<string, { icon: Promise<string | undefined>; at: number }>();
 
@@ -39,22 +41,81 @@ function load(origin: string, options: SiteIconOptions): Promise<string | undefi
 }
 
 async function findIcon(origin: string, options: SiteIconOptions): Promise<string | undefined> {
-  const get = (url: string) =>
-    (options.fetch ?? fetch)(url, { redirect: "follow", signal: AbortSignal.timeout(options.timeoutMs ?? 3000) });
+  const timeoutMs = options.timeoutMs ?? 3000;
+  const get = (url: string, signal?: AbortSignal) => {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const combined = signal
+      ? (typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeoutSignal]) : signal)
+      : timeoutSignal;
+    return (options.fetch ?? fetch)(url, { redirect: "follow", signal: combined });
+  };
   const page = await get(`${origin}/`).catch(() => undefined);
   const base = page?.url || `${origin}/`;
   // A home page that redirects to a single sign-on host shows that host's icon, not the site's.
-  const own = page?.ok && new URL(base).origin === origin;
-  const html = own ? await readCapped(page, MAX_HTML_BYTES).catch(() => undefined) : undefined;
-  const candidates = [...(html ? iconLinks(new TextDecoder().decode(html), base) : []), `${origin}/favicon.ico`];
-  for (const url of new Set(candidates)) {
-    const response = await get(url).catch(() => undefined);
-    if (!response?.ok) continue;
-    const bytes = await readCapped(response, MAX_ICON_BYTES).catch(() => undefined);
-    const type = bytes && sniff(bytes);
-    if (type) return `data:${type};base64,${base64(bytes)}`;
+  const own = Boolean(page?.ok && new URL(base).origin === origin);
+  if (!own) {
+    await page?.body?.cancel().catch(() => undefined);
+  }
+  const html = own && page ? await readCapped(page, MAX_HTML_BYTES).catch(() => undefined) : undefined;
+  const uniqueCandidates = [...new Set([...(html ? iconLinks(DECODER.decode(html), base) : []), `${origin}/favicon.ico`])];
+  // Probe up to 4 candidates at a time while preserving priority order (SVG > largest > favicon.ico),
+  // aborting lower-priority probes as soon as a higher-priority winner is guaranteed.
+  for (let start = 0; start < uniqueCandidates.length; start += PROBE_CONCURRENCY) {
+    const batch = uniqueCandidates.slice(start, start + PROBE_CONCURRENCY);
+    const winner = await probeBatchByPriority(batch, get);
+    if (winner) return winner;
   }
   return undefined;
+}
+
+function probeBatchByPriority(
+  batch: readonly string[],
+  get: (url: string, signal?: AbortSignal) => Promise<Response>,
+): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const controllers = batch.map(() => new AbortController());
+    const results = new Array<string | undefined>(batch.length);
+    const settled = new Array<boolean>(batch.length).fill(false);
+    let finished = false;
+
+    const tryResolve = () => {
+      if (finished) return;
+      for (let i = 0; i < batch.length; i += 1) {
+        if (!settled[i]) return;
+        if (results[i] !== undefined) {
+          finished = true;
+          for (let j = i + 1; j < controllers.length; j += 1) {
+            controllers[j]!.abort();
+          }
+          resolve(results[i]);
+          return;
+        }
+      }
+      finished = true;
+      resolve(undefined);
+    };
+
+    batch.forEach((url, index) => {
+      void (async () => {
+        try {
+          const response = await get(url, controllers[index]!.signal).catch(() => undefined);
+          if (!response?.ok) {
+            await response?.body?.cancel().catch(() => undefined);
+            return undefined;
+          }
+          const bytes = await readCapped(response, MAX_ICON_BYTES).catch(() => undefined);
+          const type = bytes && sniff(bytes);
+          return type ? `data:${type};base64,${base64(bytes)}` : undefined;
+        } catch {
+          return undefined;
+        }
+      })().then((icon) => {
+        results[index] = icon;
+        settled[index] = true;
+        tryResolve();
+      });
+    });
+  });
 }
 
 /** `<link rel="…icon…">` hrefs, best first. */
@@ -93,21 +154,56 @@ function sniff(bytes: Uint8Array): string | undefined {
   if (starts(0x47, 0x49, 0x46, 0x38)) return "image/gif";
   if (starts(0xff, 0xd8, 0xff)) return "image/jpeg";
   if (starts(0x52, 0x49, 0x46, 0x46) && String.fromCharCode(...bytes.subarray(8, 12)) === "WEBP") return "image/webp";
-  const head = new TextDecoder().decode(bytes.subarray(0, 512)).trimStart();
+  const head = DECODER.decode(bytes.subarray(0, 512)).trimStart();
   if (/^(?:<\?xml[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*(?:<!DOCTYPE svg[^>]*>\s*)?<svg[\s>]/iu.test(head)) return "image/svg+xml";
   return undefined;
 }
 
 async function readCapped(response: Response, limit: number): Promise<Uint8Array | undefined> {
   if (Number(response.headers.get("content-length") ?? 0) > limit) {
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => undefined);
     return undefined;
   }
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  return bytes.byteLength > limit ? undefined : bytes;
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return bytes.byteLength > limit ? undefined : bytes;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel().catch(() => undefined);
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
+type NodeBufferCtor = {
+  from(buffer: ArrayBufferLike, byteOffset: number, length: number): { toString(encoding: "base64"): string };
+};
+
 function base64(bytes: Uint8Array): string {
+  const NodeBuffer = (globalThis as { Buffer?: NodeBufferCtor }).Buffer;
+  if (NodeBuffer) {
+    return NodeBuffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
   let binary = "";
   for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
   return btoa(binary);

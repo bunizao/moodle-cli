@@ -38,15 +38,52 @@ export const TOOL_CATALOG = moodleCatalog.operations.map(op => {
 
 // Hosts draw icons in their own UI, so keep them out of the base tool catalog.
 const LISTED_TOOLS = TOOL_CATALOG.map(tool => ({ ...tool, icons: TOOL_ICONS[tool.name as ToolName] }));
+const READ_ONLY_LISTED_TOOLS = LISTED_TOOLS.filter(tool => !WRITE_TOOLS.has(tool.name));
 
 // The remote Worker has no filesystem, so it never lists the upload tool.
 function toolsFor(gateway: MoodleGateway) {
-  return gateway.submitAssignment ? LISTED_TOOLS : LISTED_TOOLS.filter(tool => !WRITE_TOOLS.has(tool.name));
+  return gateway.submitAssignment ? LISTED_TOOLS : READ_ONLY_LISTED_TOOLS;
 }
 
 // Results are parsed against the contract before they are sent, so publishing the
-// output schema only adds bytes to every tools/list a client ever reads.
-export const TOOL_OUTPUT_SCHEMAS = Object.fromEntries(Object.entries(intentContracts).map(([name, contract]) => [name, compactSchema(z.toJSONSchema(contract.output))]));
+// output schema only adds bytes to every tools/list a client ever reads. Build
+// JSON schemas lazily on property access so module startup stays free of Zod work.
+const outputSchemaCache: Record<string, unknown> = {};
+function outputSchemaFor(name: string): unknown {
+  if (!Object.hasOwn(intentContracts, name)) return undefined;
+  if (!(name in outputSchemaCache)) {
+    outputSchemaCache[name] = compactSchema(z.toJSONSchema(intentContracts[name as ToolName].output));
+  }
+  return outputSchemaCache[name];
+}
+export const TOOL_OUTPUT_SCHEMAS: Record<string, unknown> = new Proxy({} as Record<string, unknown>, {
+  get(_target, prop) {
+    return typeof prop === "string" ? outputSchemaFor(prop) : undefined;
+  },
+  has(_target, prop) {
+    return typeof prop === "string" && Object.hasOwn(intentContracts, prop);
+  },
+  ownKeys() {
+    return Object.keys(intentContracts);
+  },
+  getOwnPropertyDescriptor(_target, prop) {
+    if (typeof prop !== "string" || !Object.hasOwn(intentContracts, prop)) return undefined;
+    return { configurable: true, enumerable: true, value: outputSchemaFor(prop), writable: false };
+  },
+});
+
+let legacySchemas: {
+  getUser: z.ZodType;
+  listActivities: z.ZodType;
+  listForums: z.ZodType;
+} | undefined;
+function getLegacySchemas() {
+  return (legacySchemas ??= {
+    getUser: z.object({}).strict(),
+    listActivities: z.object({ courseId: z.number().int().positive(), sectionId: z.number().int().optional(), includeLabels: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(200) }).strict(),
+    listForums: z.object({ courseId: z.number().int().positive().optional(), limit: z.number().int().min(1).max(200).default(50) }).strict(),
+  });
+}
 
 function compactSchema(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(compactSchema);
@@ -185,34 +222,36 @@ async function callTool(gateway: MoodleGateway, params: Record<string, unknown> 
     delete args.alertsLimit; delete args.todoLimit;
   }
   const contract = intentContracts[name as ToolName];
+  let parsedArgs: Record<string, unknown> | undefined;
   if (contract) {
     const checked = contract.input.safeParse(args);
     if (!checked.success) throw new McpCallError("INVALID_TOOL_ARGUMENTS", `Invalid arguments for ${requested}.`, checked.error.issues);
+    parsedArgs = checked.data as Record<string, unknown>;
   }
   try {
     const service = createIntentService(gateway);
     let structuredContent: Record<string, unknown>;
     let payload: unknown;
     if (name === "file") {
-      const input = intentContracts.file.input.parse(args);
+      const input = parsedArgs!;
       payload = await gateway.getFile({ source: await service.fileSource(input.ref as string | number) });
       const file = payload as MoodleFile;
       structuredContent = intentContracts.file.output.parse({ file: { name: file.name, mime_type: file.mimeType, bytes: file.bytes, uri: file.uri } });
     } else if (name === "get_user") {
-      z.object({}).strict().parse(args);
+      getLegacySchemas().getUser.parse(args);
       const u = await gateway.getUser();
       structuredContent = stripEmpty({ user: { id: u.userid, name: u.fullname, siteurl: u.siteurl, timezone: u.timezone } }) as Record<string, unknown>;
     } else if (name === "list_activities") {
-      const input = z.object({ courseId: z.number().int().positive(), sectionId: z.number().int().optional(), includeLabels: z.boolean().default(false), limit: z.number().int().min(1).max(200).default(200) }).strict().parse(args);
+      const input = getLegacySchemas().listActivities.parse(args) as { courseId: number; sectionId?: number; includeLabels: boolean; limit: number };
       const { sections } = await gateway.getCourse({ courseId: input.courseId });
       const rows = sections.filter(s => input.sectionId === undefined || s.id === input.sectionId).flatMap(s => s.activities.filter(a => input.includeLabels || a.modname !== "label").map(a => activityRow(a, s)));
       structuredContent = stripEmpty({ activities: rows.slice(0, input.limit).map(r => activitySchema.parse(stripEmpty(r))), total: rows.length }) as Record<string, unknown>;
     } else if (name === "list_forums") {
-      const input = z.object({ courseId: z.number().int().positive().optional(), limit: z.number().int().min(1).max(200).default(50) }).strict().parse(args);
+      const input = getLegacySchemas().listForums.parse(args) as { courseId?: number; limit: number };
       const rows = await gateway.listForums({ courseId: input.courseId });
       structuredContent = stripEmpty({ forums: rows.slice(0, input.limit).map(f => ({ id: f.id, name: f.name, unit_id: f.course_id })), total: rows.length }) as Record<string, unknown>;
     } else {
-      structuredContent = await service.run(name as ToolName, args);
+      structuredContent = await service.run(name as ToolName, parsedArgs!, { parsed: true });
     }
     return { content: toolContent(name === "file" ? "get_file" : name, payload, structuredContent), structuredContent, resultType: "complete", _meta: RESULT_META };
   } catch (error) {

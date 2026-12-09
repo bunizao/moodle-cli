@@ -1,7 +1,8 @@
 import { createEncryptionKeyring, decryptValue, encryptValue, type EncryptionKeyring } from "./crypto.js";
 import { createMoodleClientCore, MoodleClientCoreApiError } from "../moodle-client-core.js";
 import { createMoodleGateway, MoodleGatewayError, type MoodleGateway } from "../mcp/gateway.js";
-import { createMoodleMcpServer } from "../mcp/server.js";
+import { createMoodleMcpServer, type MoodleMcpServer } from "../mcp/server.js";
+import { createCachedGateway, type CachedMoodleGateway, type CloudflareCacheLike } from "./gateway-cache.js";
 import { fetchLatestVersion, isNewerVersion, updateHint, UPDATE_CHECK_TTL_MS, type LatestVersionRecord } from "../update-core.js";
 import { VERSION } from "../version.js";
 import type { McpRequestContext } from "../mcp/protocol.js";
@@ -51,6 +52,7 @@ export interface DurableObjectStorageLike {
 
 export interface DurableObjectStateLike {
   storage: DurableObjectStorageLike;
+  waitUntil?(promise: Promise<unknown>): void;
 }
 
 export interface SessionBrokerEnv extends OktaSecretsEnv {
@@ -107,6 +109,7 @@ export interface SessionBrokerDependencies {
   now?: () => number;
   // okta-auth's sign-in; injected in tests.
   oktaSignIn?: (options: SignInOptions) => Promise<SignInResult>;
+  edgeCache?: CloudflareCacheLike | null;
 }
 
 type Admission = "ok" | "revision_conflict" | "owner_claim_required";
@@ -127,6 +130,7 @@ interface StoredSession {
   mobile_token?: MobileToken;
   last_mint_at?: number;
   mobile_token_failed?: boolean;
+  cache_epoch?: number;
 }
 
 export class SessionBroker {
@@ -134,6 +138,16 @@ export class SessionBroker {
   private readonly dependencies: SessionBrokerDependencies;
   private keyringPromise: Promise<EncryptionKeyring> | undefined;
   private renewing: Promise<StoredSession | null> | null = null;
+  // In-isolate caches on the Durable Object avoid repeating storage reads, AES-GCM
+  // decrypts, and discarding MoodleClientCore's short-TTL caches on every /mcp turn.
+  private sessionLoaded = false;
+  private cachedSession: StoredSession | undefined;
+  private cachedGateway?: { revision: number; cookieValue: string; sesskey: string; cacheEpoch: number; gateway: CachedMoodleGateway };
+  private cachedServer?: { gateway: MoodleGateway; key: string; server: MoodleMcpServer };
+  private latestVersionLoaded = false;
+  private latestVersionCache: LatestVersionRecord | undefined;
+  private latestVersionRefresh: Promise<string | undefined> | null = null;
+  private latestVersionRetryAt = 0;
 
   constructor(
     private readonly state: DurableObjectStateLike,
@@ -174,24 +188,35 @@ export class SessionBroker {
     }
 
     const { signInUrl, ...context } = envelope.context;
+    const method = isRecord(envelope.request) && typeof envelope.request.method === "string"
+      ? envelope.request.method
+      : undefined;
+    const isNotification = isRecord(envelope.request) && envelope.request.id === undefined;
     const session = await this.loadSession();
     // Without a usable session the connector still initializes and lists tools, so a
     // hosted client shows it as connected and every tool call says where to sign in.
     let live = session && isLive(session, this.now()) ? session : null;
-    if (!live) live = await this.renewOnce(session);
+    if (!isNotification && method !== "ping" && !live) live = await this.renewOnce(session);
     const signedIn = live !== null;
     const gateway = live
       ? this.gatewayFor(live)
-      : signedOutGateway();
+      : SIGNED_OUT_GATEWAY;
     // Only initialize pays for the registry lookup, and only once a day; every
     // session then starts with the notice until the Worker is redeployed.
-    const initializing = isRecord(envelope.request) && envelope.request.method === "initialize";
+    const initializing = method === "initialize";
     const latest = initializing ? await this.latestVersion(true) : undefined;
     const instructions = [
       ...(signedIn ? [] : [signInUrl ? `Moodle is not signed in yet; ask the user to open ${signInUrl} and sign in.` : "Moodle is not signed in yet; ask the user to run moodle mcp login."]),
       ...(latest && isNewerVersion(latest, VERSION) ? [`${updateHint(VERSION, latest)} to redeploy this server.`] : []),
     ];
-    const server = createMoodleMcpServer(gateway, { instructions, ...(signInUrl ? { signInUrl } : {}) });
+    const serverKey = `${signInUrl ?? ""}\0${instructions.join("\n")}`;
+    let server: MoodleMcpServer;
+    if (this.cachedServer && this.cachedServer.gateway === gateway && this.cachedServer.key === serverKey) {
+      server = this.cachedServer.server;
+    } else {
+      server = createMoodleMcpServer(gateway, { instructions, ...(signInUrl ? { signInUrl } : {}) });
+      this.cachedServer = { gateway, key: serverKey, server };
+    }
     const response = await server.handle(envelope.request, context);
     return Response.json({ response }, { headers: { "cache-control": "private, no-store" } });
   }
@@ -200,15 +225,35 @@ export class SessionBroker {
   // read recovers here once and retries; the core shares that recovery with any
   // other read already in flight.
   private gatewayFor(session: StoredSession): MoodleGateway {
+    const sessionEpoch = session.cache_epoch ?? 0;
+    if (
+      this.cachedGateway
+      && this.cachedGateway.revision === session.revision
+      && this.cachedGateway.cookieValue === session.cookie_value
+      && this.cachedGateway.sesskey === session.sesskey
+      && this.cachedGateway.cacheEpoch === sessionEpoch
+    ) {
+      return this.cachedGateway.gateway;
+    }
     let used = session;
-    return createMoodleGateway(createMoodleClientCore(this.env.MOODLE_ORIGIN, {
+    let cachedGw: CachedMoodleGateway | undefined;
+    const rawGateway = createMoodleGateway(createMoodleClientCore(this.env.MOODLE_ORIGIN, {
       cookie: { name: session.cookie_name, value: session.cookie_value },
       sesskey: session.sesskey,
       userid: session.moodle_user_id,
       fetchImpl: this.dependencies.fetchImpl,
+      now: this.now,
       onLoginRequired: async () => {
-        const renewed = await this.recoverRejected(used);
-        if (!renewed) throw new MoodleClientCoreApiError("No usable Moodle session could be recovered.", "servicerequireslogin");
+        const rejected = used;
+        const renewed = await this.recoverRejected(rejected);
+        if (!renewed) {
+          void cachedGw?.invalidate(true);
+          if (this.cachedGateway?.gateway === cachedGw) {
+            this.cachedGateway = undefined;
+            this.cachedServer = undefined;
+          }
+          throw new MoodleClientCoreApiError("No usable Moodle session could be recovered.", "servicerequireslogin");
+        }
         used = renewed;
         return {
           cookie: { name: renewed.cookie_name, value: renewed.cookie_value },
@@ -218,7 +263,37 @@ export class SessionBroker {
           },
         };
       },
+      onSessionRejected: async (rejectedCookie) => {
+        // Moodle rejected even the replacement cookie after retry; expire that exact
+        // cookie in storage so /readyz cannot stay SESSION_VALID for a rejected session.
+        const rejected = used.cookie_value === rejectedCookie.value
+          ? used
+          : { ...used, cookie_value: rejectedCookie.value };
+        await this.expireRejectedCookie(rejected);
+        await cachedGw?.invalidate(true);
+        if (this.cachedGateway?.gateway === cachedGw) {
+          this.cachedGateway = undefined;
+          this.cachedServer = undefined;
+        }
+      },
     }));
+    const gateway = createCachedGateway(rawGateway, {
+      now: this.now,
+      fileCacheScope: `${this.env.MOODLE_ORIGIN}\0${session.moodle_user_id}\0${session.revision}\0${session.cookie_value}`,
+      cacheEpoch: sessionEpoch,
+      onInvalidate: () => this.bumpSessionCacheEpoch(used),
+      ...(this.dependencies.edgeCache !== undefined ? { edgeCache: this.dependencies.edgeCache } : {}),
+      ...(this.state.waitUntil ? { waitUntil: (promise: Promise<unknown>) => this.state.waitUntil!(promise) } : {}),
+    });
+    cachedGw = gateway;
+    this.cachedGateway = {
+      revision: session.revision,
+      cookieValue: session.cookie_value,
+      sesskey: session.sesskey,
+      cacheEpoch: sessionEpoch,
+      gateway,
+    };
+    return gateway;
   }
 
   async alarm(): Promise<void> {
@@ -232,13 +307,51 @@ export class SessionBroker {
   // The Worker can only report a newer release; deploying one needs the owner's
   // Cloudflare credentials, which stay on their machine.
   private async latestVersion(refresh: boolean): Promise<string | undefined> {
-    const cached = await this.state.storage.get<LatestVersionRecord>(LATEST_VERSION_KEY);
+    if (!this.latestVersionLoaded) {
+      this.latestVersionCache = await this.state.storage.get<LatestVersionRecord>(LATEST_VERSION_KEY);
+      this.latestVersionLoaded = true;
+    }
+    const cached = this.latestVersionCache;
     if (cached && this.now() - cached.checked_at < UPDATE_CHECK_TTL_MS) return cached.latest;
-    if (!refresh) return cached?.latest;
-    const latest = await fetchLatestVersion(this.dependencies.fetchImpl, 3000);
-    if (!latest) return cached?.latest;
-    await this.state.storage.put<LatestVersionRecord>(LATEST_VERSION_KEY, { latest, checked_at: this.now() });
-    return latest;
+    if (!refresh || this.now() < this.latestVersionRetryAt) return cached?.latest;
+    if (!this.latestVersionRefresh) {
+      const refreshWork = fetchLatestVersion(this.dependencies.fetchImpl, 1500)
+        .then(async (latest) => {
+          if (!latest) {
+            this.latestVersionRetryAt = this.now() + 5 * 60 * 1000;
+            return this.latestVersionCache?.latest;
+          }
+          this.latestVersionRetryAt = 0;
+          const record: LatestVersionRecord = { latest, checked_at: this.now() };
+          this.latestVersionCache = record;
+          this.latestVersionLoaded = true;
+          await this.state.storage.put<LatestVersionRecord>(LATEST_VERSION_KEY, record);
+          return latest;
+        })
+        .catch(() => {
+          this.latestVersionRetryAt = this.now() + 5 * 60 * 1000;
+          return this.latestVersionCache?.latest;
+        })
+        .finally(() => {
+          this.latestVersionRefresh = null;
+        });
+      this.latestVersionRefresh = refreshWork;
+      this.state.waitUntil?.(refreshWork);
+    }
+    // When a previous cached version exists, return immediately so initialize never stalls on npm.
+    if (cached?.latest) return cached.latest;
+    // On a cold DO with no cached value yet, cap the wait tightly so slow npm never blocks handshake for 3s.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.latestVersionRefresh,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), 400);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async ready(): Promise<Response> {
@@ -345,6 +458,7 @@ export class SessionBroker {
         next_alarm_at: nextAlarmAt,
         expires_at: expiresAt(now, validation.remainingSeconds),
         failure_count: 0,
+        cache_epoch: (current?.cache_epoch ?? 0) + 1,
         // The account check above makes the stored token safe to keep, unless
         // Moodle already refused it; then this sign-in fetches a fresh one.
         ...(current?.mobile_token && !current.mobile_token_failed ? { mobile_token: current.mobile_token } : {}),
@@ -404,22 +518,7 @@ export class SessionBroker {
       const latest = await this.loadSession();
       if (!latest) return "missing";
       if (!sameSession(latest, current)) return latest;
-      // A kept token retries on a slow schedule, in case Moodle was only briefly
-      // unwell; without one, only a new sign-in brings the session back.
-      const mintRetryAt = latest.mobile_token && latest.failure_count < MAX_MINT_RETRIES ? this.now() + MINT_RETRY_MS : null;
-      const oktaRetryAt = await this.oktaRetryAt();
-      const retryAt = mintRetryAt !== null && oktaRetryAt !== null ? Math.min(mintRetryAt, oktaRetryAt) : mintRetryAt ?? oktaRetryAt;
-      const expired = {
-        ...latest,
-        last_error_code: "SESSION_EXPIRED",
-        expires_at: this.now(),
-        next_alarm_at: retryAt,
-        failure_count: latest.mobile_token ? latest.failure_count + 1 : latest.failure_count,
-      };
-      if (await this.putIfCurrent(latest, expired)) {
-        if (retryAt) await this.state.storage.setAlarm(retryAt);
-        else await this.state.storage.deleteAlarm?.();
-      }
+      await this.expireSessionIfCurrent(latest);
       return "expired";
     }
 
@@ -441,7 +540,9 @@ export class SessionBroker {
       await this.state.storage.setAlarm(nextAlarmAt);
       return updated;
     }
-    return await this.loadSession() ?? "missing";
+    const latest = await this.loadSession();
+    if (!latest) return "missing";
+    return isLive(latest, now) ? latest : "expired";
   }
 
   // Trade a live cookie for a durable token once, right after it is stored. Any
@@ -550,11 +651,84 @@ export class SessionBroker {
 
   // Moodle refused a cookie the record still calls live. Someone may already have
   // replaced it; otherwise mint a fresh one the same way an expired record would.
+  // When renewal fails and storage still holds that exact rejected revision, mark
+  // it expired via CAS and retire its gateway/edge cache without touching any
+  // concurrent replacement revision.
   private async recoverRejected(used: StoredSession): Promise<StoredSession | null> {
     const latest = await this.loadSession();
     if (!latest || latest.moodle_user_id !== used.moodle_user_id) return null;
-    if (!sameSession(latest, used)) return isLive(latest, this.now()) ? latest : this.renewOnce(latest);
-    return this.renewOnce(latest);
+    if (!sameSession(latest, used)) {
+      return isLive(latest, this.now()) ? latest : this.renewOnce(latest);
+    }
+    const renewed = await this.renewOnce(latest);
+    if (renewed) return renewed;
+    const after = await this.loadSession();
+    if (!after || after.moodle_user_id !== used.moodle_user_id) return null;
+    if (!sameSession(after, used)) {
+      return isLive(after, this.now()) ? after : null;
+    }
+    await this.expireSessionIfCurrent(after, { onlyIfLive: true });
+    return null;
+  }
+
+  private async expireRejectedCookie(rejected: StoredSession): Promise<boolean> {
+    const latest = await this.loadSession();
+    if (
+      !latest
+      || latest.moodle_user_id !== rejected.moodle_user_id
+      || latest.cookie_value !== rejected.cookie_value
+    ) {
+      return false;
+    }
+    return this.expireSessionIfCurrent(latest, { onlyIfLive: true });
+  }
+
+  private async bumpSessionCacheEpoch(expected: StoredSession): Promise<void> {
+    await this.transaction(async (storage) => {
+      const current = await this.readSession(storage);
+      if (!current || !sameSession(current, expected)) return;
+      await this.writeSession(storage, {
+        ...current,
+        cache_epoch: (current.cache_epoch ?? 0) + 1,
+      });
+    });
+  }
+
+  private async expireSessionIfCurrent(
+    expected: StoredSession,
+    options: { onlyIfLive?: boolean } = {},
+  ): Promise<boolean> {
+    const oktaRetryAt = await this.oktaRetryAt();
+    let scheduledRetryAt: number | null = null;
+    const updated = await this.transaction(async (storage) => {
+      const current = await this.readSession(storage);
+      const now = this.now();
+      if (!current || !sameSession(current, expected)) return false;
+      if (options.onlyIfLive && !isLive(current, now)) return false;
+      // A kept token retries on a slow schedule, in case Moodle was only briefly
+      // unwell; without one, only a new sign-in brings the session back.
+      const mintRetryAt = current.mobile_token && current.failure_count < MAX_MINT_RETRIES
+        ? now + MINT_RETRY_MS
+        : null;
+      scheduledRetryAt = mintRetryAt !== null && oktaRetryAt !== null
+        ? Math.min(mintRetryAt, oktaRetryAt)
+        : mintRetryAt ?? oktaRetryAt;
+      const expired: StoredSession = {
+        ...current,
+        last_error_code: "SESSION_EXPIRED",
+        expires_at: now,
+        next_alarm_at: scheduledRetryAt,
+        failure_count: current.mobile_token ? current.failure_count + 1 : current.failure_count,
+        cache_epoch: (current.cache_epoch ?? 0) + 1,
+      };
+      await this.writeSession(storage, expired);
+      return true;
+    });
+    if (updated) {
+      if (scheduledRetryAt) await this.state.storage.setAlarm(scheduledRetryAt);
+      else await this.state.storage.deleteAlarm?.();
+    }
+    return updated;
   }
 
   private async renewFromMobileToken(current: StoredSession): Promise<StoredSession | null> {
@@ -592,8 +766,9 @@ export class SessionBroker {
         expires_at: expiresAt(now, validation.remainingSeconds),
         failure_count: 0,
         mobile_token_failed: false,
+        cache_epoch: (attempted.cache_epoch ?? 0) + 1,
       };
-      if (!await this.putIfCurrent(attempted, renewed)) return null;
+      if (!await this.putIfCurrent(attempted, renewed, { allowEpochAdvance: true })) return null;
       await this.state.storage.setAlarm(nextAlarmAt);
       return renewed;
     } catch {
@@ -614,17 +789,39 @@ export class SessionBroker {
     if (await this.putIfCurrent(current, updated)) await this.state.storage.setAlarm(nextAlarmAt);
   }
 
-  private putIfCurrent(expected: StoredSession, updated: StoredSession): Promise<boolean> {
+  private putIfCurrent(
+    expected: StoredSession,
+    updated: StoredSession,
+    options: { allowEpochAdvance?: boolean } = {},
+  ): Promise<boolean> {
     return this.transaction(async (storage) => {
       const current = await this.readSession(storage);
-      if (current?.revision !== expected.revision || current.cookie_value !== expected.cookie_value
-        || current.last_mint_at !== expected.last_mint_at) return false;
-      await this.writeSession(storage, updated);
+      if (
+        !current
+        || current.revision !== expected.revision
+        || current.cookie_value !== expected.cookie_value
+        || current.last_mint_at !== expected.last_mint_at
+      ) {
+        return false;
+      }
+      if (
+        !options.allowEpochAdvance
+        && ((current.cache_epoch ?? 0) !== (expected.cache_epoch ?? 0)
+          || current.last_error_code !== expected.last_error_code)
+      ) {
+        return false;
+      }
+      await this.writeSession(storage, {
+        ...updated,
+        cache_epoch: options.allowEpochAdvance
+          ? Math.max((current.cache_epoch ?? 0) + 1, updated.cache_epoch ?? 0)
+          : Math.max(current.cache_epoch ?? 0, updated.cache_epoch ?? 0),
+      });
       return true;
     });
   }
 
-  private async readSession(storage: DurableObjectStorageLike): Promise<StoredSession | undefined> {
+  private async readSessionRecord(storage: DurableObjectStorageLike): Promise<{ session: StoredSession; needsWrite: boolean } | undefined> {
     const record = await storage.get<Record<string, unknown>>(SESSION_STORAGE_KEY);
     if (!record) return undefined;
     if (record.version === 2 && typeof record.encrypted_session === "string") {
@@ -632,12 +829,16 @@ export class SessionBroker {
       const session = JSON.parse(decrypted.value) as StoredSession;
       if (typeof session.cookie_value !== "string" || typeof session.sesskey !== "string"
         || !Number.isSafeInteger(session.moodle_user_id) || session.moodle_user_id <= 0) throw new Error("Invalid encrypted session.");
-      return session;
+      return { session, needsWrite: decrypted.needsRotation };
     }
     if (typeof record.encrypted_cookie !== "string") throw new Error("Invalid legacy session.");
     const { encrypted_cookie, ...metadata } = record;
     const cookie = await decryptValue(encrypted_cookie, await this.keyring());
-    return { ...metadata, cookie_value: cookie.value } as unknown as StoredSession;
+    return { session: { ...metadata, cookie_value: cookie.value } as unknown as StoredSession, needsWrite: true };
+  }
+
+  private async readSession(storage: DurableObjectStorageLike): Promise<StoredSession | undefined> {
+    return (await this.readSessionRecord(storage))?.session;
   }
 
   private async writeSession(storage: DurableObjectStorageLike, session: StoredSession): Promise<void> {
@@ -645,17 +846,39 @@ export class SessionBroker {
       version: 2,
       encrypted_session: await encryptValue(JSON.stringify(session), await this.keyring()),
     });
+    this.cachedSession = session;
+    this.sessionLoaded = true;
+    const sessionEpoch = session.cache_epoch ?? 0;
+    if (
+      this.cachedGateway
+      && (this.cachedGateway.revision !== session.revision
+        || this.cachedGateway.cookieValue !== session.cookie_value
+        || this.cachedGateway.sesskey !== session.sesskey
+        || this.cachedGateway.cacheEpoch !== sessionEpoch
+        || !isLive(session, this.now()))
+    ) {
+      void this.cachedGateway.gateway.invalidate(true);
+      this.cachedGateway = undefined;
+      this.cachedServer = undefined;
+    }
   }
 
   private async loadSession(): Promise<StoredSession | undefined> {
+    if (this.sessionLoaded) return this.cachedSession;
     return this.transaction(async (storage) => {
-      const record = await storage.get<{ version?: number; encrypted_session?: string }>(SESSION_STORAGE_KEY);
-      if (!record) return undefined;
-      const session = await this.readSession(storage);
-      if (session && (record.version !== 2 || (await decryptValue(record.encrypted_session!, await this.keyring())).needsRotation)) {
-        await this.writeSession(storage, session);
+      const loaded = await this.readSessionRecord(storage);
+      if (!loaded) {
+        this.cachedSession = undefined;
+        this.sessionLoaded = true;
+        return undefined;
       }
-      return session;
+      if (loaded.needsWrite) {
+        await this.writeSession(storage, loaded.session);
+      } else {
+        this.cachedSession = loaded.session;
+        this.sessionLoaded = true;
+      }
+      return loaded.session;
     });
   }
 
@@ -807,3 +1030,5 @@ function signedOutGateway(): MoodleGateway {
     listNewsForums: fail,
   };
 }
+
+const SIGNED_OUT_GATEWAY = signedOutGateway();

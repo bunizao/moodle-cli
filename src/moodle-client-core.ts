@@ -226,6 +226,8 @@ export interface MoodleClientCoreOptions {
   clearSessionCache?: () => Promise<void>;
   writeSessionCache?: (session: MoodleClientSessionSnapshot) => Promise<void>;
   onLoginRequired?: () => Promise<{ cookie: MoodleSessionCookie; pageContext: PageContext }>;
+  /** Invoked when a session cookie is still rejected after reauthentication retry (no retry remaining). */
+  onSessionRejected?: (cookie: MoodleSessionCookie) => Promise<void> | void;
 }
 
 interface AjaxEnvelopeItem {
@@ -280,6 +282,7 @@ export class MoodleClientCore {
   private writeSessionCache?: (session: MoodleClientSessionSnapshot) => Promise<void>;
   private readonly errors: MoodleClientErrorAdapter;
   private onLoginRequired?: () => Promise<{ cookie: MoodleSessionCookie; pageContext: PageContext }>;
+  private onSessionRejected?: (cookie: MoodleSessionCookie) => Promise<void> | void;
   // Reads run in parallel and Moodle rejects them all at once; they must share one
   // reauthentication. The generation tells a late rejection that a newer session exists.
   private authGeneration = 0;
@@ -337,6 +340,7 @@ export class MoodleClientCore {
     this.writeSessionCache = resolvedOptions.writeSessionCache;
     this.errors = resolvedOptions.errorAdapter ?? DEFAULT_ERROR_ADAPTER;
     this.onLoginRequired = resolvedOptions.onLoginRequired;
+    this.onSessionRejected = resolvedOptions.onSessionRejected;
     this.forum = new ForumModule({
       baseUrl: this.baseUrl,
       call: async (functionName, args) => {
@@ -1234,15 +1238,17 @@ export class MoodleClientCore {
   /** Uploads files into an assignment and reads the receipt back from the site. */
   async submitAssignment(request: SubmitAssignmentRequest): Promise<SubmissionReceipt> {
     await this.ensureSession();
-    const receipt = await submitAssignmentFiles({
-      baseUrl: this.baseUrl,
-      labels: await this.siteLabels(),
-      request: (url, init, options) => this.requestAbsolute(url, init, options),
-      fail: (message, moodleErrorCode) => this.errors.api(message, moodleErrorCode),
-      usage: (message, hint) => this.errors.usage ? this.errors.usage(message, hint) : new MoodleClientCoreError("usage", message, hint),
-    }, request);
-    if (!request.dryRun) await this.invalidateReadCaches();
-    return receipt;
+    try {
+      return await submitAssignmentFiles({
+        baseUrl: this.baseUrl,
+        labels: await this.siteLabels(),
+        request: (url, init, options) => this.requestAbsolute(url, init, options),
+        fail: (message, moodleErrorCode) => this.errors.api(message, moodleErrorCode),
+        usage: (message, hint) => this.errors.usage ? this.errors.usage(message, hint) : new MoodleClientCoreError("usage", message, hint),
+      }, request);
+    } finally {
+      if (!request.dryRun) await this.invalidateReadCaches();
+    }
   }
 
   /** Starts a new attempt, or resumes the one already in progress, and returns its first page. */
@@ -1436,19 +1442,21 @@ export class MoodleClientCore {
     }
     const payload = requests.map((request, index) => ({ index, methodname: request.methodname, args: request.args ?? {} }));
     const sentGeneration = this.authGeneration;
+    const sentCookie = this.cookie;
     const response = await fetchWithSession(`${this.baseUrl}${AJAX_SERVICE_PATH}?sesskey=${encodeURIComponent(this.sesskey ?? "")}&info=${requests.map((request) => request.methodname).join(",")}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        cookie: `${this.cookie.name}=${this.cookie.value}`,
+        cookie: `${sentCookie.name}=${sentCookie.value}`,
       },
       body: JSON.stringify(payload),
-    }, this.baseUrl, this.cookie, this.fetchImpl);
+    }, this.baseUrl, sentCookie, this.fetchImpl);
     if (isSiteLoginUrl(this.baseUrl, response.url)) {
       if (this.onLoginRequired && allowRetry) {
         await this.reauthenticate(sentGeneration);
         return this.callBatchInternal(requests, false);
       }
+      await this.onSessionRejected?.(sentCookie);
       throw this.errors.api("Session expired", "servicerequireslogin");
     }
     const body = await response.json();
@@ -1474,13 +1482,13 @@ export class MoodleClientCore {
       learned = true;
     }
     if (learned) await this.writeCache();
-    if (
-      allowRetry &&
-      this.onLoginRequired &&
-      results.some((result) => result !== undefined && !result.ok && this.errors.isLoginRequired(result.error))
-    ) {
-      await this.reauthenticate(sentGeneration);
-      return this.callBatchInternal(requests, false);
+    const hasLoginRequired = results.some((result) => result !== undefined && !result.ok && this.errors.isLoginRequired(result.error));
+    if (hasLoginRequired) {
+      if (allowRetry && this.onLoginRequired) {
+        await this.reauthenticate(sentGeneration);
+        return this.callBatchInternal(requests, false);
+      }
+      await this.onSessionRejected?.(sentCookie);
     }
     return results;
   }
@@ -1515,12 +1523,14 @@ export class MoodleClientCore {
 
   private async requestAbsoluteInternal(url: string, init: RequestInit, allowRetry: boolean, allowErrorStatus = false): Promise<Response> {
     const sentGeneration = this.authGeneration;
-    const response = await fetchWithSession(url, init, this.baseUrl, this.cookie, this.fetchImpl);
+    const sentCookie = this.cookie;
+    const response = await fetchWithSession(url, init, this.baseUrl, sentCookie, this.fetchImpl);
     if (isSiteLoginUrl(this.baseUrl, response.url)) {
       if (this.onLoginRequired && allowRetry) {
         await this.reauthenticate(sentGeneration);
         return this.requestAbsoluteInternal(url, init, false, allowErrorStatus);
       }
+      await this.onSessionRejected?.(sentCookie);
       throw this.errors.api("Session expired", "servicerequireslogin");
     }
     if (!response.ok && !allowErrorStatus) {

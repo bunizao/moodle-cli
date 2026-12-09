@@ -11,6 +11,7 @@ export default defineConfig({
   bundle: true,
   noExternal: ["node-html-parser", "zod", "@bunizao/cli-kit", "okta-auth-cli"],
   clean: false,
+  minify: true,
   sourcemap: false,
   dts: false,
   splitting: false,
