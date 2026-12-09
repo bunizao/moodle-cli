@@ -6,8 +6,44 @@ export function stripEmpty(value: unknown): unknown {
   return value === "" || value === undefined ? undefined : value;
 }
 
+const VALID_TIMEZONES = new Map<string, boolean>();
+const ISO_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
+
+function getIsoFormatter(timezone: string): Intl.DateTimeFormat {
+  let formatter = ISO_FORMATTERS.get(timezone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+      timeZoneName: "longOffset",
+    });
+    if (ISO_FORMATTERS.size > 64) ISO_FORMATTERS.clear();
+    ISO_FORMATTERS.set(timezone, formatter);
+  }
+  return formatter;
+}
+
 export function timezoneFor(value?: string): { timezone: string; timezone_source: string } {
-  try { if (value && value !== "99") { new Intl.DateTimeFormat("en", { timeZone: value }).format(); return { timezone: value, timezone_source: "site" }; } } catch { /* An invalid site timezone falls back to the host clock. */ }
+  if (value && value !== "99") {
+    let valid = VALID_TIMEZONES.get(value);
+    if (valid === undefined) {
+      try {
+        getIsoFormatter(value);
+        valid = true;
+      } catch {
+        valid = false;
+      }
+      if (VALID_TIMEZONES.size > 64) VALID_TIMEZONES.clear();
+      VALID_TIMEZONES.set(value, valid);
+    }
+    if (valid) return { timezone: value, timezone_source: "site" };
+  }
   // Most profiles leave the site timezone unset, so the machine clock is the honest
   // default; a Worker resolves to UTC here and reports it as a fallback.
   const host = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -16,10 +52,18 @@ export function timezoneFor(value?: string): { timezone: string; timezone_source
 
 export function isoTime(epoch: number | undefined, timezone = "UTC"): string | undefined {
   if (!epoch) return undefined;
-  const date = new Date(epoch * 1000);
-  const parts = new Intl.DateTimeFormat("sv-SE", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZoneName: "longOffset" }).formatToParts(date);
-  const get = (type: string) => parts.find(p => p.type === type)?.value ?? "";
-  return `${get("year")}-${get("month")}-${get("day")}T${get("hour")}:${get("minute")}:${get("second")}${get("timeZoneName").replace("GMT", "") || "+00:00"}`;
+  const parts = getIsoFormatter(timezone).formatToParts(new Date(epoch * 1000));
+  let year = "", month = "", day = "", hour = "", minute = "", second = "", offset = "";
+  for (const p of parts) {
+    if (p.type === "year") year = p.value;
+    else if (p.type === "month") month = p.value;
+    else if (p.type === "day") day = p.value;
+    else if (p.type === "hour") hour = p.value;
+    else if (p.type === "minute") minute = p.value;
+    else if (p.type === "second") second = p.value;
+    else if (p.type === "timeZoneName") offset = p.value;
+  }
+  return `${year}-${month}-${day}T${hour}:${minute}:${second}${offset.replace("GMT", "") || "+00:00"}`;
 }
 export function unitRow(c: Course, tz = "UTC") { return { id: c.id, code: c.shortname, name: c.fullname, start: isoTime(c.startdate, tz), start_at: c.startdate || undefined, end: isoTime(c.enddate, tz), end_at: c.enddate, hidden: c.visible === false ? true : undefined }; }
 export function activityRow(a: Activity, section?: Section) { return { id: a.id, name: a.name, type: a.modname, section_id: section?.id, description: a.description, files: a.file_entries, completion: a.completion, available: a.available, availability_reason: a.availability_reason, hidden: a.visible === false ? true : undefined }; }

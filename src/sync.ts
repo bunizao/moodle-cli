@@ -10,6 +10,7 @@ import { pipeline } from "node:stream/promises";
 import type { HTMLElement } from "node-html-parser";
 
 import type { MoodleClient } from "./client.js";
+import { createSemaphore, mapLimit, type Semaphore } from "./concurrency.js";
 import { chooseUpstreamFilename, isHtmlWrapper, looksLikeLoginPage, publicUrl, resourceLinks } from "./download.js";
 import { CliError, ConfigError, NotFoundError } from "./errors.js";
 import type { Activity, Course, FileEntry, Section } from "./models.js";
@@ -24,7 +25,9 @@ import { sitePath } from "./site-root.js";
 
 export const MANIFEST_NAME = ".moodle-sync.json";
 const SYNC_TYPES = new Set(["resource", "folder", "assign", "page", "book"]);
-const WORKERS = 4;
+const WORKERS = 6;
+const UNIT_WORKERS = 3;
+const IMAGE_WORKERS = 4;
 const ATTEMPTS = 3;
 const RETRY_STATUSES = new Set([429, 502, 503, 504]);
 // A saved page carries its images inline; one larger than this stays a link to Moodle.
@@ -80,6 +83,10 @@ interface ManifestFile {
   last_modified?: string;
   /** A page or book has no validators; the hash of what it shows stands in for them. */
   content_sha1?: string;
+  /** Hash of cleaned page HTML before image inlining so unchanged pages can validate images with 304s. */
+  raw_sha1?: string;
+  /** HTTP validators for inlined pluginfile images so reruns skip re-downloading unchanged images. */
+  image_validators?: Record<string, { etag?: string; last_modified?: string }>;
 }
 
 interface Manifest {
@@ -109,6 +116,7 @@ interface UnitRun {
   dryRun: boolean;
   signal?: AbortSignal;
   today: string;
+  httpPool: Semaphore;
   /** Lower-cased relative paths already spoken for; macOS and Windows ignore case. */
   claimed: Set<string>;
   seen: Set<string>;
@@ -116,20 +124,72 @@ interface UnitRun {
   result: SyncUnitResult;
 }
 
+interface UnitDirectoryIndex {
+  rootOwnUnitId?: number;
+  byUnitId: Map<number, string>;
+  reservedPaths: Set<string>;
+}
+
+async function indexUnitDirectories(root: string, site: string): Promise<UnitDirectoryIndex> {
+  const byUnitId = new Map<number, string>();
+  const reservedPaths = new Set<string>();
+  const [own, entries] = await Promise.all([
+    readJson(path.join(root, MANIFEST_NAME)),
+    readdir(root, { withFileTypes: true }).catch(() => []),
+  ]);
+  const rootOwnUnitId = own?.site === site && typeof own.unit_id === "number" ? own.unit_id : undefined;
+  const subdirs = entries.filter((entry) => entry.isDirectory());
+  await mapLimit(subdirs, 16, async (entry) => {
+    const dirPath = path.join(root, entry.name);
+    const manifest = await readJson(path.join(dirPath, MANIFEST_NAME));
+    if (!manifest) return;
+    reservedPaths.add(dirPath.toLowerCase());
+    if (manifest.site === site && typeof manifest.unit_id === "number" && !byUnitId.has(manifest.unit_id)) {
+      byUnitId.set(manifest.unit_id, dirPath);
+    }
+  });
+  return { rootOwnUnitId, byUnitId, reservedPaths };
+}
+
+function claimUnitDirectory(root: string, course: Course, index: UnitDirectoryIndex): string {
+  // Running inside the unit's own folder syncs that folder, not a copy nested in it.
+  if (index.rootOwnUnitId === course.id) return root;
+  const existing = index.byUnitId.get(course.id);
+  if (existing) return existing;
+  const name = pathSegment(course.shortname || course.fullname || `Unit ${course.id}`);
+  for (let count = 0; ; count++) {
+    const suffix = count === 0 ? "" : ` (${course.id}${count === 1 ? "" : `-${count}`})`;
+    const directory = path.join(root, name + suffix);
+    const key = directory.toLowerCase();
+    // A manifest belonging to another unit or site, or a sibling unit claimed in this run, reserves the folder's name.
+    if (!index.reservedPaths.has(key)) {
+      index.reservedPaths.add(key);
+      index.byUnitId.set(course.id, directory);
+      return directory;
+    }
+  }
+}
+
 export async function syncUnits(client: MoodleClient, courses: readonly Course[], options: SyncOptions): Promise<SyncResult> {
   const root = path.resolve(options.root);
-  const units: SyncUnitResult[] = [];
-  for (const course of courses) {
+  const site = client.baseUrl.replace(/\/+$/u, "");
+  const dirIndex = await indexUnitDirectories(root, site);
+  // Claim target folders synchronously up front so concurrent courses with colliding sanitized names stay separate.
+  const planned = courses.map((course) => ({ course, directory: claimUnitDirectory(root, course, dirIndex) }));
+  const units = new Array<SyncUnitResult>(planned.length);
+  let completedUnits = 0;
+  const httpPool = createSemaphore(WORKERS);
+  await eachLimit(planned.map((entry, index) => ({ ...entry, index })), Math.min(UNIT_WORKERS, Math.max(1, planned.length)), async ({ course, directory, index }) => {
     throwIfCancelled(options.signal);
-    units.push(await syncUnit(client, course, root, options));
-  }
+    const prefix = planned.length > 1 ? `(${completedUnits + 1}/${planned.length}) ` : "";
+    units[index] = await syncUnit(client, course, directory, site, options, prefix, httpPool);
+    completedUnits += 1;
+  });
   return { dry_run: Boolean(options.dryRun), units };
 }
 
-async function syncUnit(client: MoodleClient, course: Course, root: string, options: SyncOptions): Promise<SyncUnitResult> {
+async function syncUnit(client: MoodleClient, course: Course, directory: string, site: string, options: SyncOptions, prefix = "", httpPool = createSemaphore(WORKERS)): Promise<SyncUnitResult> {
   const label = course.shortname || course.fullname || String(course.id);
-  const site = client.baseUrl.replace(/\/+$/u, "");
-  const directory = await unitDirectory(root, course, site);
   const manifest = await readManifest(directory, course.id, site);
   const run: UnitRun = {
     client,
@@ -138,13 +198,14 @@ async function syncUnit(client: MoodleClient, course: Course, root: string, opti
     dryRun: Boolean(options.dryRun),
     signal: options.signal,
     today: localDate(options.now?.() ?? new Date()),
+    httpPool,
     claimed: new Set(Object.values(manifest.files).map((file) => file.path.toLowerCase())),
     seen: new Set(),
     failedSources: new Set(),
     result: { unit_id: course.id, unit: label, directory, changes: [], unchanged: 0, problems: [] },
   };
 
-  options.onProgress?.(`Reading ${label}`);
+  options.onProgress?.(`${prefix}Reading ${label}`);
   let sections: Section[];
   try {
     sections = await client.getCourseContents(course.id);
@@ -168,15 +229,26 @@ async function syncUnit(client: MoodleClient, course: Course, root: string, opti
         run.failedSources.add(`cm:${activity.id}`);
         run.result.problems.push({ item: activity.name, message: problemMessage(error) });
       }
-      for (const item of items) {
-        try {
-          await syncItem(run, item);
-        } catch (error) {
-          rethrowFatal(error);
-          run.result.problems.push({ item: item.name || item.label, message: problemMessage(error) });
+      if (items.length > 1) {
+        await eachLimit(items, WORKERS, async (item) => {
+          try {
+            await syncItem(run, item);
+          } catch (error) {
+            rethrowFatal(error);
+            run.result.problems.push({ item: item.name || item.label, message: problemMessage(error) });
+          }
+        });
+      } else {
+        for (const item of items) {
+          try {
+            await syncItem(run, item);
+          } catch (error) {
+            rethrowFatal(error);
+            run.result.problems.push({ item: item.name || item.label, message: problemMessage(error) });
+          }
         }
       }
-      options.onProgress?.(`Syncing ${label} · ${++done}/${activities.length}`);
+      options.onProgress?.(`${prefix}Syncing ${label} · ${++done}/${activities.length}`);
     });
   } catch (error) {
     // Files already replaced must be on record, or the next run takes them for your edits.
@@ -237,10 +309,12 @@ async function listActivity(run: UnitRun, activity: Activity, sectionDir: string
   }
   if (activity.modname === "resource") {
     const known = run.manifest.files[source];
-    const url = known?.url ?? await resourceFileUrl(run.client, activity.id);
+    const url = known?.url ?? await run.httpPool.run(() => resourceFileUrl(run.client, activity.id));
     return [{ key: source, label: activity.name, url, dir: sectionDir, resourceId: activity.id }];
   }
-  const detail = activity.modname === "folder" ? await run.client.getFolder(activity.id) : await run.client.getAssignment(activity.id);
+  const detail = await run.httpPool.run(async () => activity.modname === "folder"
+    ? run.client.getFolder(activity.id)
+    : run.client.getAssignment(activity.id, { includeLimits: false }));
   const dir = joinRelative(sectionDir, pathSegment(activity.name));
   return detail.file_entries.map((entry: FileEntry) => {
     const stored = storedPath(entry.url);
@@ -290,60 +364,160 @@ async function syncItem(run: UnitRun, item: SyncItem): Promise<void> {
 // before this function is called again, and no manifest is advanced until it completes.
 async function syncFile(run: UnitRun, item: SyncItem): Promise<void> {
   const known = run.manifest.files[item.key];
-  let url = item.url;
-  let response = await fetchFile(run, url, known);
-  if (known && item.resourceId && (response.status === 404 || response.status === 410)) {
-    // The old file is gone: the resource now holds a different one.
-    await response.body?.cancel().catch(() => undefined);
-    url = await resourceFileUrl(run.client, item.resourceId);
-    response = await fetchFile(run, url, undefined);
-  }
-  if (response.status === 304) {
+  const downloaded = await run.httpPool.run(async () => {
+    let url = item.url;
+    let response = await fetchFile(run, url, known);
+    if (known && item.resourceId && (response.status === 404 || response.status === 410)) {
+      // The old file is gone: the resource now holds a different one.
+      await response.body?.cancel().catch(() => undefined);
+      url = await resourceFileUrl(run.client, item.resourceId);
+      response = await fetchFile(run, url, undefined);
+    }
+    if (response.status === 304) {
+      await response.body?.cancel().catch(() => undefined);
+      return { kind: "unchanged" as const };
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new CliError(response.status === 404 ? "not_found" : "upstream", `Moodle answered HTTP ${response.status}.`);
+    }
+    const relative = joinRelative(item.dir, fileNameSegment(chooseUpstreamFilename({ response, sourceUrl: url, requestUrl: url, targetName: item.name })));
+    if (run.dryRun) {
+      await response.body?.cancel().catch(() => undefined);
+      return { kind: "dry" as const, relative };
+    }
+    const target = await prepareTarget(run, relative);
+    const temporary = await streamToTemporary(response, target, run.signal);
+    return {
+      kind: "fetched" as const,
+      url,
+      relative,
+      temporary,
+      etag: response.headers.get("etag"),
+      lastModified: response.headers.get("last-modified"),
+    };
+  });
+  if (downloaded.kind === "unchanged") {
     run.result.unchanged++;
     return;
   }
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new CliError(response.status === 404 ? "not_found" : "upstream", `Moodle answered HTTP ${response.status}.`);
+  if (downloaded.kind === "dry") {
+    return reportDryRun(run, item.key, downloaded.relative);
   }
-  const relative = joinRelative(item.dir, fileNameSegment(chooseUpstreamFilename({ response, sourceUrl: url, requestUrl: url, targetName: item.name })));
-  if (run.dryRun) {
-    await response.body?.cancel().catch(() => undefined);
-    return reportDryRun(run, item.key, relative);
-  }
-  const target = await prepareTarget(run, relative);
-  const temporary = await streamToTemporary(response, target, run.signal);
-  await settle(run, item.key, relative, temporary, {
-    url,
-    ...optional("etag", response.headers.get("etag")),
-    ...optional("last_modified", response.headers.get("last-modified")),
+  await settle(run, item.key, downloaded.relative, downloaded.temporary, {
+    url: downloaded.url,
+    ...optional("etag", downloaded.etag),
+    ...optional("last_modified", downloaded.lastModified),
   });
+}
+
+interface PrefetchedImage {
+  dataUri?: string;
+  validator?: { etag?: string; last_modified?: string };
+}
+
+async function readImagePayload(response: Response): Promise<PrefetchedImage> {
+  const type = response.headers.get("content-type")?.split(";")[0].trim() ?? "";
+  if (!response.ok || !type.startsWith("image/") || Number(response.headers.get("content-length")) > INLINE_IMAGE_LIMIT) {
+    await response.body?.cancel().catch(() => undefined);
+    return {};
+  }
+  const etag = response.headers.get("etag") ?? undefined;
+  const lastModified = response.headers.get("last-modified") ?? undefined;
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (bytes.length > INLINE_IMAGE_LIMIT) return {};
+  return {
+    dataUri: `data:${type};base64,${bytes.toString("base64")}`,
+    ...(etag || lastModified ? { validator: { ...(etag ? { etag } : {}), ...(lastModified ? { last_modified: lastModified } : {}) } } : {}),
+  };
 }
 
 // A page or book is saved as one self-contained HTML file. Moodle sends no validators for
 // either, so each run reads it again and compares what it shows with the last copy.
 async function syncDocument(run: UnitRun, item: SyncItem): Promise<void> {
-  const response = await requestWithRetry(run, item.url, {});
-  if (!response.ok || !isHtmlWrapper(response)) {
-    await response.body?.cancel().catch(() => undefined);
-    if (response.ok) throw new CliError("upstream", "Moodle answered with a file where a page was expected.");
-    throw new CliError(response.status === 404 ? "not_found" : "upstream", `Moodle answered HTTP ${response.status}.`);
-  }
-  const html = await response.text();
+  const html = await run.httpPool.run(async () => {
+    const response = await requestWithRetry(run, item.url, {});
+    if (!response.ok || !isHtmlWrapper(response)) {
+      await response.body?.cancel().catch(() => undefined);
+      if (response.ok) throw new CliError("upstream", "Moodle answered with a file where a page was expected.");
+      throw new CliError(response.status === 404 ? "not_found" : "upstream", `Moodle answered HTTP ${response.status}.`);
+    }
+    return response.text();
+  });
   if (looksLikeLoginPage(html)) throw new CliError("auth", "Moodle returned a login page instead of a page.", "Run `moodle auth login`.");
   const content = parseSavedDocumentHtml(html, run.client.baseUrl);
   if (!content) throw new NotFoundError("The page shows nothing to save.");
-  await inlineImages(run, content);
-  const contentSha1 = createHash("sha1").update(content.toString()).digest("hex");
-  if (run.manifest.files[item.key]?.content_sha1 === contentSha1) {
+  const rawHtml = content.toString();
+  const rawSha1 = createHash("sha1").update(rawHtml).digest("hex");
+  const known = run.manifest.files[item.key];
+  const pluginImages = collectPluginImages(run, content);
+  const uniqueImageUrls = [...new Set(pluginImages.map(({ src }) => src))];
+
+  // Fast path: when cleaned HTML matches the last run and every unique embedded image has a
+  // validator, validate deduplicated URLs conditionally (304) to avoid re-downloading/inlining.
+  let prefetched: Map<string, PrefetchedImage> | undefined;
+  if (known?.raw_sha1 === rawSha1) {
+    if (!uniqueImageUrls.length) {
+      run.result.unchanged++;
+      return;
+    }
+    const validators = known.image_validators;
+    const allHaveValidators = validators && uniqueImageUrls.every((src) => {
+      const v = validators[src];
+      return Boolean(v?.etag || v?.last_modified);
+    });
+    if (allHaveValidators) {
+      const checks = await mapLimit(uniqueImageUrls, IMAGE_WORKERS, async (src) => run.httpPool.run(async () => {
+        const v = validators[src]!;
+        const headers: Record<string, string> = {};
+        if (v.etag) headers["if-none-match"] = v.etag;
+        if (v.last_modified) headers["if-modified-since"] = v.last_modified;
+        try {
+          const res = await requestWithRetry(run, src, headers);
+          if (res.status === 304) {
+            await res.body?.cancel().catch(() => undefined);
+            return { src, unchanged: true as const };
+          }
+          return { src, unchanged: false as const, payload: await readImagePayload(res) };
+        } catch (error) {
+          rethrowFatal(error);
+          return { src, unchanged: false as const, payload: undefined };
+        }
+      }));
+      if (checks.every((entry) => entry.unchanged)) {
+        run.result.unchanged++;
+        return;
+      }
+      prefetched = new Map();
+      for (const entry of checks) {
+        if (!entry.unchanged && entry.payload) {
+          prefetched.set(entry.src, entry.payload);
+        }
+      }
+    }
+  }
+
+  const imageValidators = await inlineImages(run, pluginImages, prefetched);
+  const renderedHtml = pluginImages.length ? content.toString() : rawHtml;
+  const contentSha1 = createHash("sha1").update(renderedHtml).digest("hex");
+  if (known?.content_sha1 === contentSha1) {
+    if (!run.dryRun && known) {
+      known.raw_sha1 = rawSha1;
+      if (Object.keys(imageValidators).length) known.image_validators = imageValidators;
+    }
     run.result.unchanged++;
     return;
   }
   const relative = joinRelative(item.dir, fileNameSegment(item.name!));
   if (run.dryRun) return reportDryRun(run, item.key, relative);
   const target = await prepareTarget(run, relative);
-  const temporary = await writeTemporary(standaloneHtml(item.label, item.url, content.toString()), target);
-  await settle(run, item.key, relative, temporary, { url: item.url, content_sha1: contentSha1 });
+  const temporary = await writeTemporary(standaloneHtml(item.label, item.url, renderedHtml), target);
+  await settle(run, item.key, relative, temporary, {
+    url: item.url,
+    content_sha1: contentSha1,
+    raw_sha1: rawSha1,
+    ...(Object.keys(imageValidators).length ? { image_validators: imageValidators } : {}),
+  });
 }
 
 async function reportDryRun(run: UnitRun, key: string, relative: string): Promise<void> {
@@ -408,25 +582,48 @@ async function prepareTarget(run: UnitRun, relative: string): Promise<string> {
   return target;
 }
 
-// Images Moodle serves only to a signed-in browser are embedded, so the saved page reads
-// the same offline. One that fails or is too large stays a link.
-async function inlineImages(run: UnitRun, content: HTMLElement): Promise<void> {
+function collectPluginImages(run: UnitRun, content: HTMLElement): Array<{ image: HTMLElement; src: string }> {
+  const results: Array<{ image: HTMLElement; src: string }> = [];
   for (const image of content.querySelectorAll("img[src]")) {
     const src = image.getAttribute("src") ?? "";
-    if (!sitePath(run.client.baseUrl, src)?.startsWith("/pluginfile.php/")) continue;
+    if (sitePath(run.client.baseUrl, src)?.startsWith("/pluginfile.php/")) {
+      results.push({ image, src });
+    }
+  }
+  return results;
+}
+
+// Images Moodle serves only to a signed-in browser are embedded, so the saved page reads
+// the same offline. One that fails or is too large stays a link.
+async function inlineImages(
+  run: UnitRun,
+  images: Array<{ image: HTMLElement; src: string }>,
+  prefetched?: Map<string, PrefetchedImage>,
+): Promise<Record<string, { etag?: string; last_modified?: string }>> {
+  const validators: Record<string, { etag?: string; last_modified?: string }> = {};
+  if (!images.length) return validators;
+  // Deduplicate fetches when the same image URL appears multiple times in a page/book.
+  const uniqueUrls = [...new Set(images.map(({ src }) => src))];
+  const inlinedByUrl = new Map<string, string>();
+  await mapLimit(uniqueUrls, IMAGE_WORKERS, async (src) => {
     try {
-      const response = await requestWithRetry(run, src, {});
-      const type = response.headers.get("content-type")?.split(";")[0].trim() ?? "";
-      if (!response.ok || !type.startsWith("image/") || Number(response.headers.get("content-length")) > INLINE_IMAGE_LIMIT) {
-        await response.body?.cancel().catch(() => undefined);
-        continue;
+      const payload = prefetched?.get(src) ?? await run.httpPool.run(async () => {
+        const response = await requestWithRetry(run, src, {});
+        return readImagePayload(response);
+      });
+      if (payload.dataUri) {
+        inlinedByUrl.set(src, payload.dataUri);
+        if (payload.validator) validators[src] = payload.validator;
       }
-      const bytes = Buffer.from(await response.arrayBuffer());
-      if (bytes.length <= INLINE_IMAGE_LIMIT) image.setAttribute("src", `data:${type};base64,${bytes.toString("base64")}`);
     } catch (error) {
       rethrowFatal(error);
     }
+  });
+  for (const { image, src } of images) {
+    const dataUri = inlinedByUrl.get(src);
+    if (dataUri) image.setAttribute("src", dataUri);
   }
+  return validators;
 }
 
 function standaloneHtml(title: string, source: string, content: string): string {
@@ -595,26 +792,6 @@ async function fileSha1(file: string): Promise<string> {
   const digest = createHash("sha1");
   for await (const chunk of createReadStream(file)) digest.update(chunk as Buffer);
   return digest.digest("hex");
-}
-
-// A renamed unit folder keeps syncing: the manifest inside it, not its name, says which unit it holds.
-async function unitDirectory(root: string, course: Course, site: string): Promise<string> {
-  // Running inside the unit's own folder syncs that folder, not a copy nested in it.
-  const own = await readJson(path.join(root, MANIFEST_NAME));
-  if (own?.unit_id === course.id && own.site === site) return root;
-  const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const manifest = await readJson(path.join(root, entry.name, MANIFEST_NAME));
-    if (manifest?.unit_id === course.id && manifest.site === site) return path.join(root, entry.name);
-  }
-  const name = pathSegment(course.shortname || course.fullname || `Unit ${course.id}`);
-  for (let count = 0; ; count++) {
-    const suffix = count === 0 ? "" : ` (${course.id}${count === 1 ? "" : `-${count}`})`;
-    const directory = path.join(root, name + suffix);
-    // A manifest belonging to another unit or site reserves the folder's name.
-    if (!await exists(path.join(directory, MANIFEST_NAME))) return directory;
-  }
 }
 
 async function saveManifest(run: UnitRun): Promise<void> {

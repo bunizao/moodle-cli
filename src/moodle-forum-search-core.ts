@@ -1,9 +1,10 @@
+import { mapLimit } from "./concurrency.js";
 import type { ForumDiscussion, ForumDiscussionRef, ForumSearchHit } from "./models.js";
 
 export interface ForumSearchSource {
   getForums(courseId?: number): Promise<Array<{ id: number; name: string; course_id: number; course_name: string; url: string }>>;
   getForumDiscussionRefs(forumCmid: number): Promise<ForumDiscussionRef[]>;
-  getForumDiscussion(discussionId: number): Promise<ForumDiscussion>;
+  getForumDiscussion(discussionId: number, options?: { group?: boolean; forumId?: number }): Promise<ForumDiscussion>;
 }
 
 export interface ForumSearchOptions {
@@ -18,6 +19,12 @@ export interface ForumSearchOptions {
   maxDiscussionsPerForum?: number;
   baseUrl?: string;
 }
+
+interface PreparedQuery {
+  normalized: string;
+  tokens: string[];
+}
+
 export async function searchForumContent(
   source: ForumSearchSource,
   query: string,
@@ -25,6 +32,10 @@ export async function searchForumContent(
 ): Promise<ForumSearchHit[]> {
   const cleanedQuery = query.trim();
   if (!cleanedQuery) {
+    return [];
+  }
+  const prepared = normalizeQuery(cleanedQuery);
+  if (!prepared.normalized) {
     return [];
   }
 
@@ -55,17 +66,29 @@ export async function searchForumContent(
   const seen = new Set<string>();
   const needsPosts = !titlesOnly || unreadOnly || sortBy === "recent";
 
-  // Listings and discussions are fetched a few at a time; scoring below stays in
-  // forum-then-listing order so results are deterministic.
-  const listings = await inParallel(forumRefs, 3, async (forumRef) => {
+  // Sliding-window concurrency for listings and discussions; scoring below stays in
+  // forum-then-listing order so results remain deterministic.
+  const listings = await mapLimit(forumRefs, 6, async (forumRef) => {
     const refs = await source.getForumDiscussionRefs(forumRef.id);
     return options.maxDiscussionsPerForum !== undefined ? refs.slice(0, options.maxDiscussionsPerForum) : refs;
   });
   const discussions = new Map<number, ForumDiscussion>();
   if (needsPosts) {
-    const refs = listings.flat();
-    const loaded = await inParallel(refs, 4, (ref) => source.getForumDiscussion(ref.id));
-    for (const [index, ref] of refs.entries()) discussions.set(ref.id, loaded[index]);
+    const tasks: Array<{ ref: ForumDiscussionRef; forumId: number }> = [];
+    for (let i = 0; i < forumRefs.length; i++) {
+      const forumId = forumRefs[i].id;
+      for (const ref of listings[i]) {
+        tasks.push({ ref, forumId });
+      }
+    }
+    const loaded = await mapLimit(tasks, 8, ({ ref, forumId }) =>
+      // Forum search already knows the forum module id and group metadata from the listing,
+      // so skip the redundant discussion HTML page fetch per thread.
+      source.getForumDiscussion(ref.id, { group: false, forumId }),
+    );
+    for (let i = 0; i < tasks.length; i++) {
+      discussions.set(tasks[i].ref.id, loaded[i]);
+    }
   }
 
   for (const [forumIndex, forumRef] of forumRefs.entries()) {
@@ -78,7 +101,7 @@ export async function searchForumContent(
       const matchingPostHits: Array<[number, ForumSearchHit]> = [];
 
       if (needsPosts) {
-        discussion = discussions.get(ref.id) ?? await source.getForumDiscussion(ref.id);
+        discussion = discussions.get(ref.id) ?? await source.getForumDiscussion(ref.id, { group: false, forumId: forumRef.id });
         if (discussion.posts.length) {
           latestPost = discussion.posts.reduce((latest, post) => ((post.time_created || 0) > (latest.time_created || 0) ? post : latest));
           discussionHasUnread = discussion.posts.some((post) => post.unread);
@@ -89,8 +112,8 @@ export async function searchForumContent(
         addSubjectHit({
           hits,
           seen,
-          score: matchScore(ref.subject, cleanedQuery),
-          query: cleanedQuery,
+          score: matchScorePrepared(ref.subject, prepared),
+          prepared,
           ref,
           forumRef,
           discussionHasUnread,
@@ -100,10 +123,10 @@ export async function searchForumContent(
         continue;
       }
 
-      discussion ??= await source.getForumDiscussion(ref.id);
+      discussion ??= await source.getForumDiscussion(ref.id, { group: false, forumId: forumRef.id });
       for (const post of discussion.posts) {
-        const postSubjectScore = matchScore(post.subject, cleanedQuery);
-        const postBodyScore = matchScore(post.message_text, cleanedQuery);
+        const postSubjectScore = matchScorePrepared(post.subject, prepared);
+        const postBodyScore = matchScorePrepared(post.message_text, prepared);
         if (postSubjectScore <= 0 && postBodyScore <= 0) {
           continue;
         }
@@ -127,7 +150,7 @@ export async function searchForumContent(
             post_id: post.id,
             author_name: post.author.fullname,
             matched_in: matchedIn,
-            snippet: snippetForText(matchedText, cleanedQuery),
+            snippet: includePostText ? snippetForPrepared(matchedText, prepared) : "",
             unread: post.unread,
             time_created: post.time_created,
             url: post.url || ref.url,
@@ -150,8 +173,8 @@ export async function searchForumContent(
       addSubjectHit({
         hits,
         seen,
-        score: matchScore(ref.subject, cleanedQuery),
-        query: cleanedQuery,
+        score: matchScorePrepared(ref.subject, prepared),
+        prepared,
         ref,
         forumRef,
         discussionHasUnread,
@@ -162,44 +185,49 @@ export async function searchForumContent(
   }
 
   hits.sort(sortBy === "recent" ? sortRecent : sortRelevant);
-  return hits.slice(0, options.limit ?? 20).map(([, hit]) => includePostText ? hit : { ...hit, snippet: "" });
+  return hits.slice(0, options.limit ?? 20).map(([, hit]) => (includePostText ? hit : hit.snippet ? { ...hit, snippet: "" } : hit));
 }
-async function inParallel<T, R>(items: readonly T[], size: number, run: (item: T) => Promise<R>): Promise<R[]> {
-  const results: R[] = [];
-  for (let index = 0; index < items.length; index += size) results.push(...await Promise.all(items.slice(index, index + size).map(run)));
-  return results;
+
+function collapseSpaces(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  return /[\t\r\n]|\s\s/.test(trimmed) ? trimmed.replace(/\s+/g, " ") : trimmed;
 }
+
 export function normalizeQuery(value: string): { normalized: string; tokens: string[] } {
-  const normalized = value.toLowerCase().split(/\s+/).filter(Boolean).join(" ");
-  return { normalized, tokens: normalized ? normalized.split(/\s+/) : [] };
+  const normalized = collapseSpaces(value.toLowerCase());
+  return { normalized, tokens: normalized ? normalized.split(" ") : [] };
 }
 
-export function matchScore(text: string, query: string): number {
-  const haystack = text.toLowerCase().split(/\s+/).filter(Boolean).join(" ");
-  if (!haystack) {
-    return 0;
+function matchScorePrepared(text: string, prepared: PreparedQuery): number {
+  if (!text || !prepared.normalized) return 0;
+  const haystack = collapseSpaces(text.toLowerCase());
+  if (!haystack) return 0;
+  if (haystack.includes(prepared.normalized)) {
+    return 100 + prepared.normalized.length;
   }
-
-  const { normalized, tokens } = normalizeQuery(query);
-  if (!normalized) {
-    return 0;
-  }
-  if (haystack.includes(normalized)) {
-    return 100 + normalized.length;
-  }
-  if (tokens.length && tokens.every((token) => haystack.includes(token))) {
+  const { tokens } = prepared;
+  if (tokens.length > 1) {
+    for (let i = 0; i < tokens.length; i++) {
+      if (!haystack.includes(tokens[i])) return 0;
+    }
     return 60 + tokens.length;
   }
   return 0;
 }
 
-export function snippetForText(text: string, query: string, maxLen = 120): string {
-  const cleaned = text.split(/\s+/).filter(Boolean).join(" ");
+export function matchScore(text: string, query: string): number {
+  if (!text) return 0;
+  return matchScorePrepared(text, normalizeQuery(query));
+}
+
+function snippetForPrepared(text: string, prepared: PreparedQuery, maxLen = 120): string {
+  const cleaned = collapseSpaces(text);
   if (!cleaned) {
     return "";
   }
 
-  const { normalized, tokens } = normalizeQuery(query);
+  const { normalized, tokens } = prepared;
   const lower = cleaned.toLowerCase();
   let start = normalized ? lower.indexOf(normalized) : -1;
   if (start < 0) {
@@ -228,11 +256,15 @@ export function snippetForText(text: string, query: string, maxLen = 120): strin
   return snippet;
 }
 
+export function snippetForText(text: string, query: string, maxLen = 120): string {
+  return snippetForPrepared(text, normalizeQuery(query), maxLen);
+}
+
 function addSubjectHit(args: {
   hits: Array<[number, ForumSearchHit]>;
   seen: Set<string>;
   score: number;
-  query: string;
+  prepared: PreparedQuery;
   ref: ForumDiscussionRef;
   forumRef: { id: number; name: string; course_id: number; course_name: string };
   discussionHasUnread: boolean;
@@ -262,7 +294,7 @@ function addSubjectHit(args: {
       post_id: 0,
       author_name: "",
       matched_in: "discussion_subject",
-      snippet: snippetForText(args.ref.subject, args.query),
+      snippet: snippetForPrepared(args.ref.subject, args.prepared),
       unread: args.discussionHasUnread,
       time_created: args.latestPost?.time_created ?? 0,
       url: args.ref.url,
