@@ -8,7 +8,7 @@ import { z, ZodError } from "zod";
 
 import { VERSION } from "../version.js";
 import { MoodleGatewayError, type MoodleFile, type MoodleGateway } from "./gateway.js";
-import { SERVER_ICONS, TOOL_ICONS } from "./icons.js";
+import { SERVER_ICONS } from "./icons.js";
 import {
   jsonRpcFailure,
   jsonRpcSuccess,
@@ -33,11 +33,11 @@ const aliases: Partial<Record<string, ToolName>> = { get_overview: "home", list_
 // Rendered from the Operation catalog that moodle-cli/core publishes, so unicorn lists the same tools.
 export const TOOL_CATALOG = moodleCatalog.operations.map(op => {
   const { name, description, inputSchema, annotations } = toolDefinition(op, { openWorld: true });
-  return { name, description, inputSchema: compactSchema(inputSchema), annotations };
+  return { name, description, inputSchema: compactInputSchema(inputSchema), annotations };
 });
 
-// Hosts draw icons in their own UI, so keep them out of the base tool catalog.
-const LISTED_TOOLS = TOOL_CATALOG.map(tool => ({ ...tool, icons: TOOL_ICONS[tool.name as ToolName] }));
+// Omit per-tool inline base64 icons from tools/list; the server brand icon lives on serverInfo.
+const LISTED_TOOLS = TOOL_CATALOG;
 const READ_ONLY_LISTED_TOOLS = LISTED_TOOLS.filter(tool => !WRITE_TOOLS.has(tool.name));
 
 // The remote Worker has no filesystem, so it never lists the upload tool.
@@ -91,6 +91,26 @@ function compactSchema(value: unknown): unknown {
   return value;
 }
 
+// Zod `.strict()` and `.positive()` still enforce bounds at runtime; stripping redundant
+// JSON Schema keywords from tools/list input schemas keeps every session handshake compact.
+function compactInputSchema(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(compactInputSchema);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(([key, item]) =>
+          key !== "$schema"
+          && !(key === "additionalProperties" && item === false)
+          && !(key === "exclusiveMinimum" && item === 0)
+          && !(key === "maxLength" && item === 2048)
+          && !(key === "minimum" && item === Number.MIN_SAFE_INTEGER)
+          && !(key === "maximum" && item === Number.MAX_SAFE_INTEGER))
+        .map(([key, item]) => [key, compactInputSchema(item)]),
+    );
+  }
+  return value;
+}
+
 export interface MoodleMcpServerOptions {
   name?: string;
   version?: string;
@@ -98,6 +118,8 @@ export interface MoodleMcpServerOptions {
   instructions?: string[];
   /** Where a remote owner signs in to Moodle; auth errors point here instead of the CLI. */
   signInUrl?: string;
+  /** Opt in to omitting duplicate structuredContent from tools/call responses when the caller reads text blocks only. */
+  omitStructuredContent?: boolean;
 }
 
 export interface MoodleMcpServer {
@@ -161,7 +183,7 @@ export function createMoodleMcpServer(
           });
         }
         if (request.method === "tools/call") {
-          return jsonRpcSuccess(id, await callTool(gateway, request.params, options.signInUrl));
+          return jsonRpcSuccess(id, await callTool(gateway, request.params, options.signInUrl, Boolean(options.omitStructuredContent)));
         }
         return jsonRpcFailure(id, { code: -32601, message: `Method not found: ${request.method}` });
       } catch (error) {
@@ -208,7 +230,12 @@ export function createMoodleMcpServer(
   };
 }
 
-async function callTool(gateway: MoodleGateway, params: Record<string, unknown> | undefined, signInUrl?: string): Promise<Record<string, unknown>> {
+async function callTool(
+  gateway: MoodleGateway,
+  params: Record<string, unknown> | undefined,
+  signInUrl?: string,
+  omitStructuredContent = false,
+): Promise<Record<string, unknown>> {
   const requested = typeof params?.name === "string" ? params.name : "";
   const name = Object.hasOwn(aliases, requested) ? aliases[requested]! : requested;
   if (!Object.hasOwn(intentContracts, name) && !["get_user", "list_activities", "list_forums"].includes(name)) throw new McpCallError("TOOL_NOT_FOUND", `Unknown Moodle tool: ${requested || "<missing>"}`);
@@ -230,51 +257,169 @@ async function callTool(gateway: MoodleGateway, params: Record<string, unknown> 
   }
   try {
     const service = createIntentService(gateway);
-    let structuredContent: Record<string, unknown>;
+    let resultData: Record<string, unknown>;
     let payload: unknown;
+    let fileText: string | undefined;
+    let fileOmittedBlob = false;
     if (name === "file") {
       const input = parsedArgs!;
       payload = await gateway.getFile({ source: await service.fileSource(input.ref as string | number) });
       const file = payload as MoodleFile;
-      structuredContent = intentContracts.file.output.parse({ file: { name: file.name, mime_type: file.mimeType, bytes: file.bytes, uri: file.uri } });
+      const meta: Record<string, unknown> = { name: file.name, mime_type: file.mimeType, bytes: file.bytes, uri: file.uri };
+      if (!file.mimeType.startsWith("image/")) {
+        const decoded = tryDecodeInlineText(file);
+        if (decoded !== undefined) {
+          if (decoded.length > MAX_INLINE_TEXT_CHARS) {
+            fileText = decoded.slice(0, MAX_INLINE_TEXT_CHARS);
+            meta.truncated = true;
+            meta.returned_chars = MAX_INLINE_TEXT_CHARS;
+            meta.total_chars = decoded.length;
+          } else {
+            fileText = decoded;
+          }
+        } else if (file.bytes > MAX_INLINE_BINARY_BYTES) {
+          fileOmittedBlob = true;
+          meta.omitted_blob = true;
+          meta.hint = "Binary file exceeds 256 KiB inline MCP limit; download locally with `moodle dl` or open the authenticated URI.";
+        }
+      }
+      resultData = intentContracts.file.output.parse({ file: meta });
     } else if (name === "get_user") {
       getLegacySchemas().getUser.parse(args);
       const u = await gateway.getUser();
-      structuredContent = stripEmpty({ user: { id: u.userid, name: u.fullname, siteurl: u.siteurl, timezone: u.timezone } }) as Record<string, unknown>;
+      resultData = stripEmpty({ user: { id: u.userid, name: u.fullname, siteurl: u.siteurl, timezone: u.timezone } }) as Record<string, unknown>;
     } else if (name === "list_activities") {
       const input = getLegacySchemas().listActivities.parse(args) as { courseId: number; sectionId?: number; includeLabels: boolean; limit: number };
       const { sections } = await gateway.getCourse({ courseId: input.courseId });
       const rows = sections.filter(s => input.sectionId === undefined || s.id === input.sectionId).flatMap(s => s.activities.filter(a => input.includeLabels || a.modname !== "label").map(a => activityRow(a, s)));
-      structuredContent = stripEmpty({ activities: rows.slice(0, input.limit).map(r => activitySchema.parse(stripEmpty(r))), total: rows.length }) as Record<string, unknown>;
+      resultData = stripEmpty({ activities: rows.slice(0, input.limit).map(r => activitySchema.parse(stripEmpty(r))), total: rows.length }) as Record<string, unknown>;
     } else if (name === "list_forums") {
       const input = getLegacySchemas().listForums.parse(args) as { courseId?: number; limit: number };
       const rows = await gateway.listForums({ courseId: input.courseId });
-      structuredContent = stripEmpty({ forums: rows.slice(0, input.limit).map(f => ({ id: f.id, name: f.name, unit_id: f.course_id })), total: rows.length }) as Record<string, unknown>;
+      resultData = stripEmpty({ forums: rows.slice(0, input.limit).map(f => ({ id: f.id, name: f.name, unit_id: f.course_id })), total: rows.length }) as Record<string, unknown>;
     } else {
-      structuredContent = await service.run(name as ToolName, parsedArgs!, { parsed: true });
+      const toolArgs = name === "item" && parsedArgs!.max_chars === undefined
+        ? { ...parsedArgs!, max_chars: DEFAULT_MCP_ITEM_MAX_CHARS }
+        : parsedArgs!;
+      resultData = await service.run(name as ToolName, toolArgs, { parsed: true });
     }
-    return { content: toolContent(name === "file" ? "get_file" : name, payload, structuredContent), structuredContent, resultType: "complete", _meta: RESULT_META };
+    return {
+      content: toolContent(name === "file" ? "get_file" : name, payload, resultData, fileText, fileOmittedBlob),
+      ...(omitStructuredContent ? {} : { structuredContent: resultData }),
+      resultType: "complete",
+      _meta: RESULT_META,
+    };
   } catch (error) {
     if (error instanceof ZodError && !contract) throw new McpCallError("INVALID_TOOL_ARGUMENTS", `Invalid arguments for ${requested}.`, error.issues);
     if (error instanceof ZodError) {
       // Inputs were already validated, so this is the site's data failing the result contract; say so instead of blaming Moodle.
       const mapped = { type: "MOODLE_RESULT_INVALID", message: `Moodle returned ${name} data in an unexpected shape.`, hint: "Retry once; if it persists, run the same command locally with --verbose and report the tool name.", issues: error.issues.slice(0, 5).map(issue => ({ path: issue.path.join("."), message: issue.message })) };
-      return { content: [{ type: "text", text: JSON.stringify({ error: mapped }) }], structuredContent: { error: mapped }, isError: true, resultType: "complete", _meta: RESULT_META };
+      return {
+        content: [{ type: "text", text: JSON.stringify({ error: mapped }) }],
+        ...(omitStructuredContent ? {} : { structuredContent: { error: mapped } }),
+        isError: true,
+        resultType: "complete",
+        _meta: RESULT_META,
+      };
     }
     const mapped = error instanceof ReferenceError ? { type: error.code, code: error.code, message: error.message, hint: error.hint, candidates: error.candidates } : mapMoodleError(error, WRITE_TOOLS.has(name), signInUrl);
-    return { content: [{ type: "text", text: JSON.stringify({ error: mapped }) }], structuredContent: { error: mapped }, isError: true, resultType: "complete", _meta: RESULT_META };
+    return {
+      content: [{ type: "text", text: JSON.stringify({ error: mapped }) }],
+      ...(omitStructuredContent ? {} : { structuredContent: { error: mapped } }),
+      isError: true,
+      resultType: "complete",
+      _meta: RESULT_META,
+    };
   }
 }
 
-function toolContent(name: string, payload: unknown, structuredContent: unknown): Array<Record<string, unknown>> {
-  // Some hosted clients only expose content to the model. Serialize the validated
-  // result here too, so IDs and details remain available for follow-up calls.
-  const text = { type: "text", text: JSON.stringify(structuredContent) };
+const DEFAULT_MCP_ITEM_MAX_CHARS = 24_000;
+const MAX_INLINE_BINARY_BYTES = 256 * 1024;
+const MAX_INLINE_TEXT_CHARS = 64_000;
+const TEXT_MIME_TYPES = new Set([
+  "application/json",
+  "application/xml",
+  "application/javascript",
+  "application/ecmascript",
+  "application/typescript",
+  "application/yaml",
+  "application/x-yaml",
+  "application/csv",
+  "application/sql",
+  "application/x-sh",
+  "application/x-python",
+  "application/xhtml+xml",
+]);
+const TEXT_EXTENSIONS = /\.(?:txt|md|markdown|csv|tsv|json|ya?ml|xml|html?|css|m?[jt]sx?|py|sql|sh|bash|zsh|r|c|h|cpp|hpp|java|tex|log|ics|toml|ini|cfg|conf|env|ipynb)$/iu;
+
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+
+function tryDecodeInlineText(file: MoodleFile): string | undefined {
+  const mime = file.mimeType.split(";", 1)[0]!.trim().toLowerCase();
+  const textLike = mime.startsWith("text/")
+    || TEXT_MIME_TYPES.has(mime)
+    || mime.endsWith("+json")
+    || mime.endsWith("+xml")
+    || (mime === "application/octet-stream" && TEXT_EXTENSIONS.test(file.name));
+  if (!textLike) return undefined;
+  const charset = file.charset?.toLowerCase()
+    ?? /;\s*charset\s*=\s*"?([^";\s]+)"?/iu.exec(file.mimeType)?.[1]?.toLowerCase();
+  if (charset && charset !== "utf-8" && charset !== "utf8" && charset !== "us-ascii" && charset !== "ascii") {
+    return undefined;
+  }
+  const decoded = decodeBase64Utf8Strict(file.blob);
+  // Guard against non-UTF-8 text (e.g. Latin-1 CSVs) or binary files served with a text MIME/extension.
+  return decoded === undefined || decoded.includes("\u0000") ? undefined : decoded;
+}
+
+type NodeBufferDecodeCtor = {
+  from(input: string, encoding: "base64"): Uint8Array;
+};
+
+function decodeBase64Utf8Strict(blob: string): string | undefined {
+  try {
+    const NodeBuffer = (globalThis as { Buffer?: NodeBufferDecodeCtor }).Buffer;
+    let bytes: Uint8Array;
+    if (NodeBuffer) {
+      bytes = NodeBuffer.from(blob, "base64");
+    } else {
+      const binary = atob(blob);
+      bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    }
+    return STRICT_UTF8_DECODER.decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+function toolContent(
+  name: string,
+  payload: unknown,
+  resultData: unknown,
+  fileText?: string,
+  fileOmittedBlob = false,
+): Array<Record<string, unknown>> {
+  const text = { type: "text", text: JSON.stringify(resultData) };
   if (name !== "get_file" || !isMoodleFile(payload)) return [text];
-  // Hosted clients render images but silently drop every other binary resource type.
+  // Hosted clients render images natively as vision content.
   if (payload.mimeType.startsWith("image/")) {
     return [text, { type: "image", data: payload.blob, mimeType: payload.mimeType }];
   }
+  if (fileText !== undefined) {
+    return [
+      text,
+      {
+        type: "resource",
+        resource: {
+          uri: payload.uri,
+          mimeType: payload.mimeType,
+          text: fileText,
+        },
+      },
+    ];
+  }
+  if (fileOmittedBlob) return [text];
   return [
     text,
     {

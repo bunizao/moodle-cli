@@ -101,7 +101,7 @@ export function parseActivity(value: unknown): Activity {
     modname: stringValue(data.modname),
     url: stringValue(data.url),
     visible: booleanValue(data.visible, true),
-    description: stringValue(data.description),
+    description: htmlText(data.description, ""),
     ...(data.uservisible === false ? { available: false, availability_reason: htmlText(data.availabilityinfo, "") } : {}),
     ...(data.completiondata && typeof data.completiondata === "object" ? { completion: numberValue(asRecord(data.completiondata).state) } : {}),
     ...(Array.isArray(data.contents) ? { file_entries: data.contents.filter((f: unknown) => asRecord(f).fileurl).map((f: unknown) => ({ name: stringValue(asRecord(f).filename), url: stringValue(asRecord(f).fileurl), requires_authentication: true })) } : {}),
@@ -115,7 +115,7 @@ export function parseSection(value: unknown): Section {
     name: stringValue(data.name),
     section: numberValue(data.section),
     visible: booleanValue(data.visible, true),
-    summary: stringValue(data.summary),
+    summary: htmlText(data.summary, ""),
     ...(data.current !== undefined ? { current: booleanValue(data.current) } : {}),
     activities: asArray(data.modules).map((item) => parseActivity(item)),
   };

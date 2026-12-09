@@ -3,7 +3,7 @@ import { mapLimit } from "./concurrency.js";
 import { MoodleGatewayError, type MoodleGateway } from "./mcp/gateway.js";
 import { intentContracts, type ToolName } from "./intent-contract.js";
 import { currentSection, ReferenceError, resolveSection, resolveUnit, searchSections, sectionLabels, sectionTree, splitUnitPhrase, tokensMatch, withChildSections, type SearchMatch } from "./resolve.js";
-import { activityRow, dueRow, isoTime, itemRow, postRow, stripEmpty, timezoneFor, unitRow } from "./results.js";
+import { activityRow, compactFileEntry, dueRow, isoTime, itemRow, postRow, stripEmpty, timezoneFor, unitRow } from "./results.js";
 import { hasGrade, pageGradeReports } from "./grades.js";
 import { isSiteUrl } from "./site-root.js";
 
@@ -110,7 +110,16 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
         const tzPromise = timezone();
         const courseId = ref === undefined ? undefined : (await course(ref)).id;
         const [events, tz] = await Promise.all([gateway.getCalendar(Number(input.days), courseId), tzPromise]);
-        result = { timezone: tz, events, total: events.length }; break;
+        const offset = Number(input.offset ?? 0);
+        const page = events.slice(offset, offset + limit);
+        const paginated = offset > 0 || events.length > limit;
+        result = {
+          timezone: tz,
+          events: page,
+          total: events.length,
+          ...(paginated ? { offset, has_more: offset + page.length < events.length } : {}),
+        };
+        break;
       }
       case "units": { const [rows, tz] = await Promise.all([courses(), timezone()]); result = { units: rows.slice(0, limit).map(c => unitRow(c, tz)), total: rows.length }; break; }
       case "unit": {
@@ -122,13 +131,57 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
         // children in their parent; a chosen section brings its children, whose labels
         // name the parent because nested formats repeat child names in every week.
         const labels = sectionLabels(sections);
+        const offset = Number(input.offset ?? 0);
+        const pageLimit = input.limit !== undefined ? Number(input.limit) : undefined;
         const rows = chosen
           ? withChildSections(chosen.section, sections).map(s => ({ s, count: s.activities.length }))
           : sectionTree(sections).map(({ section, children }) => ({ s: section, count: [section, ...children].reduce((n, x) => n + x.activities.length, 0) }));
-        result = { unit: { ...unitRow(c, tz), current_section: compactCurrent(sections) }, sections: rows.map(({ s, count }) => ({ id: s.id, name: labels.get(s.id), activity_count: count, hidden: s.visible === false ? true : undefined, positional: chosen?.positional, activities: chosen ? s.activities.filter(a => a.modname !== "label").map(a => activityRow(a, s)) : undefined })), total: rows.length };
+        if (!chosen) {
+          const pageRows = pageLimit !== undefined || offset > 0
+            ? rows.slice(offset, pageLimit !== undefined ? offset + pageLimit : undefined)
+            : rows;
+          const paginated = offset > 0 || pageRows.length < rows.length;
+          result = {
+            unit: { ...unitRow(c, tz), current_section: compactCurrent(sections) },
+            sections: pageRows.map(({ s, count }) => ({ id: s.id, name: labels.get(s.id), activity_count: count, hidden: s.visible === false ? true : undefined })),
+            total: rows.length,
+            ...(paginated ? { offset, has_more: offset + pageRows.length < rows.length } : {}),
+          };
+          break;
+        }
+        const paginateActivities = pageLimit !== undefined || offset > 0;
+        let seenActivities = 0;
+        let emittedActivities = 0;
+        let totalActivities = 0;
+        const mappedSections = rows.map(({ s, count }) => {
+          const allActivities = s.activities.filter(a => a.modname !== "label").map(a => activityRow(a, s));
+          totalActivities += allActivities.length;
+          let activities = allActivities;
+          if (paginateActivities) {
+            const start = Math.max(0, offset - seenActivities);
+            const remaining = pageLimit !== undefined ? Math.max(0, pageLimit - emittedActivities) : allActivities.length;
+            activities = start < allActivities.length && remaining > 0 ? allActivities.slice(start, start + remaining) : [];
+            seenActivities += allActivities.length;
+            emittedActivities += activities.length;
+          }
+          return {
+            id: s.id,
+            name: labels.get(s.id),
+            activity_count: count,
+            hidden: s.visible === false ? true : undefined,
+            positional: chosen.positional,
+            activities,
+          };
+        });
+        result = {
+          unit: { ...unitRow(c, tz), current_section: compactCurrent(sections) },
+          sections: mappedSections,
+          total: rows.length,
+          ...(paginateActivities ? { offset, has_more: offset + emittedActivities < totalActivities } : {}),
+        };
         break;
       }
-      case "find": { const rows = await find(String(input.query), ref, input.types as string[] | undefined); result = { results: rows.slice(0, limit).map(({ activity, ...row }) => ({ ...row, files: activity?.file_entries })), total: rows.length }; break; }
+      case "find": { const rows = await find(String(input.query), ref, input.types as string[] | undefined); result = { results: rows.slice(0, limit).map(({ activity, ...row }) => ({ ...row, files: activity?.file_entries?.map(compactFileEntry) })), total: rows.length }; break; }
       case "item": {
         const id = await resolveItem(input.ref as string | number);
         const activity = await gateway.getActivity({ activityId: id });
@@ -149,7 +202,28 @@ export function createIntentService(gateway: MoodleGateway, now = () => Date.now
             if (dates.length === 1) due = { due_at: dates[0].due_at, due: isoTime(dates[0].due_at, tz) };
           }
         }
-        result = { item: { ...itemRow(activity), ...due }, threads: threads?.slice(0, 20).map(t => ({ id: t.id, name: t.subject })), total: threads?.length };
+        const maxChars = input.max_chars !== undefined ? Number(input.max_chars) : undefined;
+        const offset = Number(input.offset ?? 0);
+        const projected = { ...itemRow(activity), ...due } as Record<string, unknown>;
+        const shouldSlice = maxChars !== undefined || offset > 0;
+        const textField = shouldSlice
+          ? typeof projected.content_text === "string" && projected.content_text.length
+            ? "content_text"
+            : typeof projected.description === "string" && (offset > 0 || (maxChars !== undefined && projected.description.length > maxChars))
+              ? "description"
+              : undefined
+          : undefined;
+        if (textField) {
+          const full = projected[textField] as string;
+          if (offset > 0 || (maxChars !== undefined && full.length > maxChars)) {
+            const end = maxChars !== undefined ? offset + maxChars : full.length;
+            projected[textField] = full.slice(offset, end);
+            projected.content_total_chars = full.length;
+            if (offset > 0) projected.content_offset = offset;
+            if (end < full.length) projected.content_truncated = true;
+          }
+        }
+        result = { item: projected, threads: threads?.slice(0, 20).map(t => ({ id: t.id, name: t.subject })), total: threads?.length };
         break;
       }
       case "attempt": {

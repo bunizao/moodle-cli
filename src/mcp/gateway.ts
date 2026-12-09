@@ -74,6 +74,7 @@ export interface FileInput {
 export interface MoodleFile {
   name: string;
   mimeType: string;
+  charset?: string;
   bytes: number;
   uri: string;
   blob: string;
@@ -226,9 +227,11 @@ export function createMoodleGateway(client: MoodleClientPort, hooks: GatewayHook
         throw new MoodleGatewayError("MOODLE_FILE_NAME_MISSING", "Moodle did not provide a safe filename.");
       }
 
+      const charset = contentCharset(response);
       return {
         name,
         mimeType: contentType(response),
+        ...(charset ? { charset } : {}),
         bytes: content.byteLength,
         // The Moodle-origin URL, never the post-redirect CDN one: stripping query parameters from
         // a signed CDN link leaves an address that can only ever answer MissingKey.
@@ -382,6 +385,12 @@ function contentType(response: Response): string {
   return response.headers.get("content-type")?.split(";", 1)[0]?.trim() || "application/octet-stream";
 }
 
+function contentCharset(response: Response): string | undefined {
+  const header = response.headers.get("content-type");
+  if (!header) return undefined;
+  return /;\s*charset\s*=\s*"?([^";\s]+)"?/iu.exec(header)?.[1]?.trim().toLowerCase() || undefined;
+}
+
 function contentDispositionFilename(value: string | null): string | undefined {
   if (!value) return undefined;
   const extended = value.match(/filename\*\s*=\s*([^;]+)/iu)?.[1]?.trim().replace(/^"|"$/gu, "");
@@ -420,8 +429,18 @@ function publicFileUrl(value: string): string {
   const url = new URL(value);
   url.username = "";
   url.password = "";
+  const isResourceView = /\/mod\/resource\/view\.php$/u.test(url.pathname);
+  const resourceIds = isResourceView ? url.searchParams.getAll("id") : [];
+  const validResourceId = resourceIds.length === 1 && /^[1-9]\d*$/u.test(resourceIds[0]!.trim())
+    ? resourceIds[0]!.trim()
+    : undefined;
   for (const key of [...url.searchParams.keys()]) {
-    if (key !== "forcedownload" && key !== "download") url.searchParams.delete(key);
+    if (key === "forcedownload" || key === "download") continue;
+    if (key === "id" && validResourceId !== undefined) {
+      url.searchParams.set("id", validResourceId);
+      continue;
+    }
+    url.searchParams.delete(key);
   }
   return url.toString();
 }

@@ -11,11 +11,53 @@ const BLOCK_TAGS = new Set([
   "P", "DIV", "LI", "H1", "H2", "H3", "H4", "H5", "H6", "BLOCKQUOTE", "PRE", "TR",
 ]);
 
-function normalizeLines(raw: string): string {
-  if (!raw.includes("\n")) return cleanText(raw);
+const SKIP_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG"]);
+const INLINE_DATA_IMAGE_RE = /^data:(?:image\/|[^,]*;base64,)/iu;
+const INLINE_DATA_IMAGE_IN_TEXT_RE = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/giu;
+const ZERO_WIDTH_RE = /[\u200B\uFEFF\u00AD]/gu;
+const HTML_ENTITY_RE = /&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|([a-z]+));/giu;
+const INLINE_IMAGE_PLACEHOLDER = "[inline image omitted]";
+
+const NAMED_ENTITIES = new Map<string, string>([
+  ["nbsp", " "],
+  ["amp", "&"],
+  ["lt", "<"],
+  ["gt", ">"],
+  ["quot", '"'],
+  ["apos", "'"],
+  ["ndash", "\u2013"],
+  ["mdash", "\u2014"],
+  ["hellip", "\u2026"],
+  ["lsquo", "\u2018"],
+  ["rsquo", "\u2019"],
+  ["ldquo", "\u201C"],
+  ["rdquo", "\u201D"],
+  ["bull", "\u2022"],
+  ["middot", "\u00B7"],
+  ["copy", "\u00A9"],
+  ["reg", "\u00AE"],
+  ["trade", "\u2122"],
+  ["times", "\u00D7"],
+  ["divide", "\u00F7"],
+  ["minus", "\u2212"],
+  ["plusmn", "\u00B1"],
+  ["larr", "\u2190"],
+  ["rarr", "\u2192"],
+  ["uarr", "\u2191"],
+  ["darr", "\u2193"],
+  ["harr", "\u2194"],
+  ["shy", ""],
+  ["zwsp", ""],
+  ["zwnj", "\u200C"],
+  ["zwj", "\u200D"],
+]);
+
+function normalizeLines(raw: string, decode = true): string {
+  const clean = decode ? cleanText : cleanDecodedText;
+  if (!raw.includes("\n")) return clean(raw);
   return raw
     .split(/\r?\n/)
-    .map((line) => cleanText(line))
+    .map((line) => clean(line))
     .filter(Boolean)
     .join("\n");
 }
@@ -29,12 +71,16 @@ function collectCellText(node: HTMLElement, baseUrl: string, parts: string[]): v
     if (child.nodeType !== 1) continue;
     const el = child as HTMLElement;
     const tag = el.tagName;
+    if (SKIP_TAGS.has(tag)) continue;
     if (tag === "BR") {
       parts.push("\n");
     } else if (tag === "IMG") {
       const src = (el.getAttribute("src") ?? "").trim();
       if (!src) {
         parts.push("[image]");
+      } else if (INLINE_DATA_IMAGE_RE.test(src)) {
+        const alt = (el.getAttribute("alt") ?? "").trim();
+        parts.push(alt ? `[${alt}] ${INLINE_IMAGE_PLACEHOLDER}` : INLINE_IMAGE_PLACEHOLDER);
       } else {
         const absolute = resolveUrl(baseUrl, src);
         const label = (el.getAttribute("alt") ?? "").trim() || "image";
@@ -49,7 +95,7 @@ function collectCellText(node: HTMLElement, baseUrl: string, parts: string[]): v
 function cellText(cell: HTMLElement, baseUrl: string): string {
   const parts: string[] = [];
   collectCellText(cell, baseUrl, parts);
-  return cleanText(parts.join(""));
+  return cleanDecodedText(parts.join(""));
 }
 
 export function htmlToStructuredContent(html: string, baseUrl: string): StructuredHtmlContent {
@@ -64,9 +110,18 @@ export function htmlToStructuredContent(html: string, baseUrl: string): Structur
 
   const root = parse(html);
   const image_urls: string[] = [];
+  const seenImages = new Set<string>();
   const links: Array<{ text: string; url: string }> = [];
+  const seenLinks = new Set<string>();
   const tables: Array<{ headers: string[]; rows: string[][] }> = [];
   const parts: string[] = [];
+
+  const pushImage = (value: string): void => {
+    if (!seenImages.has(value)) {
+      seenImages.add(value);
+      image_urls.push(value);
+    }
+  };
 
   const walk = (node: HTMLElement): void => {
     for (const child of node.childNodes) {
@@ -77,6 +132,7 @@ export function htmlToStructuredContent(html: string, baseUrl: string): Structur
       if (child.nodeType !== 1) continue;
       const el = child as HTMLElement;
       const tag = el.tagName;
+      if (SKIP_TAGS.has(tag)) continue;
 
       if (tag === "BR") {
         parts.push("\n");
@@ -89,8 +145,14 @@ export function htmlToStructuredContent(html: string, baseUrl: string): Structur
           parts.push("[image]");
           continue;
         }
+        if (INLINE_DATA_IMAGE_RE.test(src)) {
+          pushImage(INLINE_IMAGE_PLACEHOLDER);
+          const alt = (el.getAttribute("alt") ?? "").trim();
+          parts.push(alt ? `[${alt}] ${INLINE_IMAGE_PLACEHOLDER}` : INLINE_IMAGE_PLACEHOLDER);
+          continue;
+        }
         const absolute = resolveUrl(baseUrl, src);
-        image_urls.push(absolute);
+        pushImage(absolute);
         const label = (el.getAttribute("alt") ?? "").trim() || "image";
         parts.push(`[${label}] ${absolute}`);
         continue;
@@ -121,10 +183,16 @@ export function htmlToStructuredContent(html: string, baseUrl: string): Structur
 
       if (tag === "A") {
         const href = (el.getAttribute("href") ?? "").trim();
-        if (href) {
+        if (href && !INLINE_DATA_IMAGE_RE.test(href)) {
           const start = parts.length;
           walk(el);
-          links.push({ text: cleanText(parts.slice(start).join("")), url: resolveUrl(baseUrl, href) });
+          const linkText = cleanDecodedText(parts.slice(start).join(""));
+          const url = resolveUrl(baseUrl, href);
+          const key = `${url}\0${linkText}`;
+          if (!seenLinks.has(key)) {
+            seenLinks.add(key);
+            links.push({ text: linkText, url });
+          }
         } else {
           walk(el);
         }
@@ -138,13 +206,26 @@ export function htmlToStructuredContent(html: string, baseUrl: string): Structur
 
   walk(root);
 
-  const text = normalizeLines(parts.join(""));
+  const text = normalizeLines(parts.join(""), false);
   return { text, image_urls, links, tables };
+}
+
+function cleanDecodedText(value: string | null | undefined): string {
+  if (!value) return "";
+  let text = value;
+  if (text.includes("data:image/")) {
+    text = text.replace(INLINE_DATA_IMAGE_IN_TEXT_RE, INLINE_IMAGE_PLACEHOLDER);
+  }
+  return text
+    .replace(ZERO_WIDTH_RE, "")
+    .replace(/\u00A0/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 export function cleanText(value: string | null | undefined): string {
   if (!value) return "";
-  return decodeHtml(value).replace(/\s+/g, " ").trim();
+  return cleanDecodedText(decodeHtml(value));
 }
 
 export function resolveUrl(baseUrl: string, href: string): string {
@@ -158,13 +239,17 @@ export function resolveUrl(baseUrl: string, href: string): string {
 
 function decodeHtml(value: string): string {
   if (!value.includes("&")) return value;
-  return value
-    .replace(/&nbsp;/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
+  return value.replace(HTML_ENTITY_RE, (match, dec?: string, hex?: string, named?: string) => {
+    if (dec !== undefined || hex !== undefined) {
+      const cp = dec !== undefined ? Number.parseInt(dec, 10) : Number.parseInt(hex!, 16);
+      if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        return "";
+      }
+      return String.fromCodePoint(cp);
+    }
+    const mapped = NAMED_ENTITIES.get(named!.toLowerCase());
+    return mapped !== undefined ? mapped : match;
+  });
 }
 
 export function filemanagerOptions(html: string, itemid: string): Record<string, unknown> | null {
