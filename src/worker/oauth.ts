@@ -1,3 +1,11 @@
+import {
+  AUTO_CONNECT_TOKEN_TTL_SECONDS,
+  CLAUDE_CLIENT_ID,
+  JWT_BEARER_GRANT,
+  verifyClaudeAssertion,
+  type AutoConnectPolicy,
+} from "@bunizao/cli-kit/auto-connect";
+
 import { digestBearerToken, verifySecret } from "./auth.js";
 import { escapeHtml, htmlResponse, page } from "./pages.js";
 
@@ -29,6 +37,9 @@ const ACCESS_PREFIX = "oauth:access:";
 const REFRESH_PREFIX = "oauth:refresh:";
 const CONSUMED_REFRESH_PREFIX = "oauth:consumed-refresh:";
 const PAIRING_KEY = "oauth:pairing";
+const ASSERTION_PREFIX = "oauth:assertion:";
+const METADATA_DOCUMENT_TIMEOUT_MS = 5_000;
+const METADATA_DOCUMENT_MAX_BYTES = 16 * 1024;
 
 export interface OAuthStorage {
   get<T>(key: string): Promise<T | undefined>;
@@ -52,6 +63,9 @@ export interface OAuthRouterOptions {
   now?: () => number;
   createSecret?: () => string;
   createPairingCode?: () => string;
+  /** Claude auto-connect (Enterprise Managed Auth); off when null or absent. */
+  autoConnect?: AutoConnectPolicy | null;
+  fetch?: typeof fetch;
 }
 
 export interface AccessGrant {
@@ -134,8 +148,11 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
   const allowedRedirectHosts = options.allowedRedirectHosts ?? DEFAULT_CLIENT_HOSTS;
   const createSecret = options.createSecret ?? randomSecret;
   const createPairingCode = options.createPairingCode ?? randomPairingCode;
+  const autoConnect = options.autoConnect ?? null;
+  const fetcher = options.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
 
   async function readClient(clientId: string): Promise<ClientRecord | undefined> {
+    if (autoConnect && isMetadataDocumentUrl(clientId)) return readMetadataDocumentClient(clientId);
     if (!/^[A-Za-z0-9_-]{1,128}$/u.test(clientId)) return undefined;
     const client = await storage.get<ClientRecord>(`${CLIENT_PREFIX}${clientId}`);
     if (!client || client.approvedAt !== undefined || client.createdAt + PENDING_CLIENT_TTL_MS > now()) return client;
@@ -149,6 +166,52 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
     }
     await storage.delete(`${CLIENT_PREFIX}${clientId}`);
     return undefined;
+  }
+
+  // A Client ID Metadata Document: the client_id is an https URL that serves the client's
+  // metadata. Claude presents its own for auto-connect, which never uses DCR, so the server
+  // accepts them while auto-connect is on. Only on a host redirects may go to, so the fetch
+  // can never be pointed at an arbitrary or private address.
+  function isMetadataDocumentUrl(value: string): boolean {
+    let parsed: URL;
+    try {
+      parsed = new URL(value);
+    } catch {
+      return false;
+    }
+    return parsed.protocol === "https:" && parsed.pathname.length > 1 && !parsed.search && !parsed.hash
+      && !parsed.username && !parsed.password && !parsed.port && value.length <= 512
+      && matchesAllowedHost(parsed.hostname, allowedRedirectHosts);
+  }
+
+  async function readMetadataDocumentClient(clientId: string): Promise<ClientRecord | undefined> {
+    // Approval is stored under the URL; the document itself is fetched fresh for each request.
+    const stored = await storage.get<ClientRecord>(`${CLIENT_PREFIX}${clientId}`);
+    let document: Record<string, unknown>;
+    try {
+      const response = await fetcher(clientId, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(METADATA_DOCUMENT_TIMEOUT_MS) });
+      const text = response.ok ? await response.text() : "";
+      if (!text || text.length > METADATA_DOCUMENT_MAX_BYTES) return stored;
+      const parsed: unknown = JSON.parse(text);
+      if (!isRecord(parsed)) return stored;
+      document = parsed;
+    } catch {
+      return stored;
+    }
+    if (document.client_id !== clientId) return undefined;
+    const method = document.token_endpoint_auth_method;
+    if (method !== undefined && method !== "none") return undefined;
+    const redirectUris = Array.isArray(document.redirect_uris)
+      ? document.redirect_uris.filter((value): value is string => typeof value === "string")
+      : [];
+    if (!redirectUris.length || redirectUris.length > 5 || redirectUris.some((value) => !isAllowedRedirectUri(value))) return undefined;
+    return {
+      clientId,
+      clientName: typeof document.client_name === "string" ? document.client_name.slice(0, 120) : new URL(clientId).hostname,
+      redirectUris,
+      createdAt: stored?.createdAt ?? now(),
+      ...(stored?.approvedAt !== undefined ? { approvedAt: stored.approvedAt } : {}),
+    };
   }
 
   function isAllowedRedirectUri(value: string): boolean {
@@ -257,7 +320,7 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
 
   async function prune(): Promise<void> {
     const current = now();
-    for (const prefix of [CODE_PREFIX, ACCESS_PREFIX, REFRESH_PREFIX, CONSUMED_REFRESH_PREFIX]) {
+    for (const prefix of [CODE_PREFIX, ACCESS_PREFIX, REFRESH_PREFIX, CONSUMED_REFRESH_PREFIX, ASSERTION_PREFIX]) {
       const entries = await storage.list<{ expiresAt: number }>({ prefix });
       for (const [key, value] of entries) {
         if (value.expiresAt <= current) await storage.delete(key);
@@ -272,6 +335,13 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
         if (value.family === family) await storage.delete(key);
       }
     }
+  }
+
+  async function issueAccessToken(grant: { clientId: string; resource: string | null; scope: string; family: string }) {
+    const accessToken = createSecret();
+    const ttlMs = AUTO_CONNECT_TOKEN_TTL_SECONDS * 1000;
+    await storage.put<TokenRecord>(`${ACCESS_PREFIX}${await digestBearerToken(accessToken)}`, { ...grant, expiresAt: now() + ttlMs });
+    return jsonNoStore({ access_token: accessToken, token_type: "Bearer", expires_in: Math.floor(ttlMs / 1000), scope: grant.scope });
   }
 
   async function issueTokens(grant: { clientId: string; resource: string | null; scope: string; family: string }) {
@@ -446,6 +516,7 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
     const grantType = form.get("grant_type");
     if (grantType === "authorization_code") return handleAuthorizationCodeGrant(form);
     if (grantType === "refresh_token") return handleRefreshTokenGrant(form);
+    if (grantType === JWT_BEARER_GRANT && autoConnect) return handleAssertionGrant(form, autoConnect);
     return oauthError(400, "unsupported_grant_type", "The grant type is not supported.");
   }
 
@@ -478,6 +549,48 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
       scope: record.scope,
       family: createSecret(),
     });
+  }
+
+  // Claude auto-connect: Claude trades a signed identity assertion for an access token, with no
+  // browser and no pairing code. The owner's issuer URL and Claude address are the approval.
+  async function handleAssertionGrant(form: URLSearchParams, policy: AutoConnectPolicy): Promise<Response> {
+    const clientId = form.get("client_id") ?? "";
+    if (clientId !== CLAUDE_CLIENT_ID) return oauthError(400, "unauthorized_client", "Only Claude can use this grant.");
+    const result = await verifyClaudeAssertion(form.get("assertion") ?? "", {
+      policy,
+      audience: issuer,
+      clientId,
+      resources: [resourceUrl, issuer],
+      requestedResource: form.get("resource"),
+      fetch: fetcher,
+      now: now(),
+      replay: {
+        claim: async (assertionIssuer, jti, expiresAt) => {
+          const key = `${ASSERTION_PREFIX}${await digestBearerToken(`${assertionIssuer} ${jti}`)}`;
+          if (await storage.get(key)) return false;
+          await storage.put(key, { expiresAt });
+          return true;
+        },
+      },
+    });
+    if (!result.ok) return oauthError(400, result.error, result.description);
+    const requestedScope = form.get("scope");
+    if (requestedScope && requestedScope.split(/\s+/u).some((scope) => scope && scope !== OAUTH_SCOPE)) {
+      return oauthError(400, "invalid_scope", `The only supported scope is ${OAUTH_SCOPE}.`);
+    }
+    // Listed under `moodle mcp clients` like any connector.
+    const client = await storage.get<ClientRecord>(`${CLIENT_PREFIX}${clientId}`);
+    if (client?.approvedAt === undefined) {
+      await storage.put<ClientRecord>(`${CLIENT_PREFIX}${clientId}`, {
+        clientId,
+        clientName: "Claude",
+        redirectUris: client?.redirectUris ?? [],
+        createdAt: client?.createdAt ?? now(),
+        approvedAt: now(),
+      });
+    }
+    await prune();
+    return issueAccessToken({ clientId, resource: resourceUrl, scope: OAUTH_SCOPE, family: createSecret() });
   }
 
   async function handleRefreshTokenGrant(form: URLSearchParams): Promise<Response> {
@@ -556,7 +669,8 @@ export function createOAuthRouter(options: OAuthRouterOptions): OAuthRouter {
           scopes_supported: [OAUTH_SCOPE],
           response_types_supported: ["code"],
           response_modes_supported: ["query"],
-          grant_types_supported: ["authorization_code", "refresh_token"],
+          grant_types_supported: autoConnect ? ["authorization_code", "refresh_token", JWT_BEARER_GRANT] : ["authorization_code", "refresh_token"],
+          ...(autoConnect ? { client_id_metadata_document_supported: true } : {}),
           token_endpoint_auth_methods_supported: ["none"],
           revocation_endpoint_auth_methods_supported: ["none"],
           code_challenge_methods_supported: ["S256"],
