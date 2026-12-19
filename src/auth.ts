@@ -1,4 +1,5 @@
 import { fetchWithSession } from "./session-fetch.js";
+import { capturedExtraCookies, isCaptchaCookieName, parseCaptchaCookies, setCapturedCookies } from "./extra-cookies.js";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -144,7 +145,9 @@ export async function getAuthenticatedSession(
     },
   };
   const browserProvider = options.browserCookieProvider ?? defaultBrowserCookieProvider;
-  const browserCookies = matchingMoodleSessionCookies(await browserProvider(baseUrl, providerOptions), baseUrl);
+  const sampledCookies = await browserProvider(baseUrl, providerOptions);
+  captureSiteCookies(baseUrl, sampledCookies);
+  const browserCookies = matchingMoodleSessionCookies(sampledCookies, baseUrl);
   const browserSession = await firstValidSession(baseUrl, browserCookies, validate);
   if (browserSession) {
     await refreshSessionCache(baseUrl, browserSession.cookie, browserSession.context, options);
@@ -153,11 +156,14 @@ export async function getAuthenticatedSession(
 
   // Opt-in, and silent for anyone without `okta` installed.
   const { sessionFromOkta } = await import("./okta.js");
-  const oktaSession = await sessionFromOkta(loginUrl(baseUrl), options, (cookies) => firstValidSession(
-    baseUrl,
-    matchingMoodleSessionCookies(cookies.map((cookie) => ({ ...cookie, source: "okta" })), baseUrl),
-    validate,
-  ));
+  const oktaSession = await sessionFromOkta(loginUrl(baseUrl), options, (cookies) => {
+    captureSiteCookies(baseUrl, cookies);
+    return firstValidSession(
+      baseUrl,
+      matchingMoodleSessionCookies(cookies.map((cookie) => ({ ...cookie, source: "okta" })), baseUrl),
+      validate,
+    );
+  });
   if (oktaSession) {
     await refreshSessionCache(baseUrl, oktaSession.cookie, oktaSession.context, options);
     return { baseUrl, cookie: oktaSession.cookie, ...oktaSession.context, fromCache: false };
@@ -268,8 +274,10 @@ async function loginViaCdp(baseUrl: string, options: BrowserLoginOptions): Promi
       env: options.env,
       onOpened: () => options.onBrowserOpened?.(url),
       isDone: async (cookies) => {
+        const mapped = cookies.map(toSessionCookie);
+        captureSiteCookies(baseUrl, mapped);
         if (resolved) return true;
-        const top = matchingMoodleSessionCookies(cookies.map(toSessionCookie), baseUrl)[0];
+        const top = matchingMoodleSessionCookies(mapped, baseUrl)[0];
         if (!top || top.value === lastChecked) return false;
         lastChecked = top.value;
         const context = await validate(baseUrl, top);
@@ -329,6 +337,8 @@ export async function authenticateWithPastedCookie(
   if (!cookie) {
     throw new AuthError(`That is not a ${MOODLE_SESSION_COOKIE_PREFIX} cookie value.`, pastedCookieHint(baseUrl));
   }
+  const captured = parseCaptchaCookies(raw);
+  if (captured.length) setCapturedCookies(captured);
   const validate = options.validateSession ?? validateSessionWithFetch(options);
   const context = await validate(baseUrl, cookie);
   if (!context) {
@@ -383,6 +393,23 @@ export function matchingMoodleSessionCookies(cookies: MoodleSessionCookie[], bas
   return ranked
     .sort((left, right) => left.rank - right.rank || right.depth - left.depth || left.index - right.index)
     .map(({ cookie }) => cookie);
+}
+
+// Keep challenge cookies the browser already earned for this site. They are
+// scoped like the session cookie so cookies from other hosts are left out.
+function captureSiteCookies(
+  baseUrl: string,
+  cookies: ReadonlyArray<{ name: string; value: string; domain?: string; path?: string }>,
+): void {
+  const host = new URL(baseUrl).hostname.toLowerCase();
+  const sitePathWithSlash = `${siteRootPath(baseUrl)}/`;
+  const matched = cookies.filter((cookie) => {
+    if (!cookie.name || !cookie.value || !isCaptchaCookieName(cookie.name)) return false;
+    if (cookieHostRank(cookie.domain, host) === null) return false;
+    const cookiePath = cookie.path || "/";
+    return sitePathWithSlash.startsWith(cookiePath.endsWith("/") ? cookiePath : `${cookiePath}/`);
+  });
+  if (matched.length) setCapturedCookies(matched);
 }
 
 export async function defaultBrowserCookieProvider(
@@ -631,7 +658,9 @@ async function firstValidSession(
 async function readCache(baseUrl: string, options: AuthOptions): Promise<AuthenticatedSession | null> {
   try {
     const cached = await readCachedSession(baseUrl, cacheOptions(options));
-    return cached ? cachedSessionToAuth(baseUrl, cached) : null;
+    if (!cached) return null;
+    if (cached.capturedCookies?.length) setCapturedCookies(cached.capturedCookies);
+    return cachedSessionToAuth(baseUrl, cached);
   } catch {
     return null;
   }
@@ -665,11 +694,14 @@ async function refreshSessionCache(
       if (previous.user) session.user = previous.user;
       if (previous.siteLabels) session.siteLabels = previous.siteLabels;
       if (previous.coursesCache) session.coursesCache = previous.coursesCache;
+      if (previous.capturedCookies?.length) session.capturedCookies = previous.capturedCookies;
       // Only carry forward a token that can actually renew. A token without a
       // privatetoken is useless for the autologin key, so dropping it lets the
       // capture below fetch a real one instead of pinning the dead value.
       if (previous.mobileToken?.privatetoken) session.mobileToken = previous.mobileToken;
     }
+    const captured = capturedExtraCookies();
+    if (captured.length) session.capturedCookies = captured;
     // A genuinely new cookie is worth one attempt to obtain a durable mobile
     // token; steady-state re-validation of the same cookie must not re-ask, and a
     // site already known not to offer the service is never probed again.
@@ -747,6 +779,7 @@ async function mintFromStoredToken(
   } catch {
     return null;
   }
+  if (stored?.capturedCookies?.length) setCapturedCookies(stored.capturedCookies);
   if (!stored?.mobileToken?.privatetoken) return null;
   const result = await mintValidatedSession(baseUrl, stored, { ...options, validateSession: validate });
   if (!result) return null;

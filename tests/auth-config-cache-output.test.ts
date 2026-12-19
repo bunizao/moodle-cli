@@ -20,6 +20,7 @@ import { browserCookieStores, cookieStoresBlocked, unreadableCookieStores } from
 import { loadConfig, normalizeBaseUrl } from "../src/config.js";
 import { ENV_MOODLE_BASE_URL, ENV_MOODLE_CONFIG, ENV_MOODLE_SESSION, ENV_MOODLE_TOKEN, ENV_MOODLE_URL } from "../src/constants.js";
 import { deleteCachedSession, readCachedSession, writeCachedSession } from "../src/session-cache.js";
+import { extraCookiePairs, setCapturedCookies, setExtraCookies } from "../src/extra-cookies.js";
 import { render, resolveFormat } from "@bunizao/cli-kit";
 import { runCli } from "../src/cli.js";
 import { createMoodleClient } from "../src/client.js";
@@ -82,6 +83,31 @@ describe("pasted cookie login", () => {
     expect(failure?.message).toContain("did not authenticate");
     expect(failure?.hint).toContain("MoodleSession");
   });
+
+  it("captures challenge cookies pasted alongside the session cookie", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-paste-captcha-"));
+    setExtraCookies([]);
+    setCapturedCookies([]);
+    try {
+      await authenticateWithPastedCookie(
+        BASE_URL,
+        `curl 'https://school.example.edu/my/' -H 'cookie: MoodleSession=pasted; aws-waf-token=waf-token; cf_clearance=cf-token; _ga=1'`,
+        { homeDir, validateSession: async () => ({ sesskey: "sess", userid: 11 }) },
+      );
+
+      expect(extraCookiePairs()).toEqual([
+        { name: "aws-waf-token", value: "waf-token" },
+        { name: "cf_clearance", value: "cf-token" },
+      ]);
+      expect((await readCachedSession(BASE_URL, { homeDir }))?.capturedCookies).toEqual([
+        { name: "aws-waf-token", value: "waf-token" },
+        { name: "cf_clearance", value: "cf-token" },
+      ]);
+    } finally {
+      setCapturedCookies([]);
+      setExtraCookies([]);
+    }
+  });
 });
 
 describe("full disk access hint", () => {
@@ -143,6 +169,81 @@ describe("auth chain", () => {
 
     expect(session.cookie.value).toBe("browser-cookie");
     expect(cdpLogin).not.toHaveBeenCalled();
+  });
+
+  it("captures challenge cookies from the browser store for validation and later cached runs", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-auth-captcha-"));
+    setExtraCookies([]);
+    setCapturedCookies([]);
+    const cookieHeaders: string[] = [];
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      cookieHeaders.push(new Headers(init?.headers).get("cookie") ?? "");
+      return new Response(`<!doctype html><html><script>var M = {"sesskey":"sess","userid":7};</script></html>`, {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    });
+    try {
+      const session = await getAuthenticatedSession(BASE_URL, {
+        homeDir,
+        env: {},
+        fetch: fetchImpl as unknown as typeof fetch,
+        browserCookieProvider: async () => [
+          { name: "MoodleSession", value: "browser-cookie", domain: "school.example.edu", path: "/" },
+          { name: "aws-waf-token", value: "waf-token", domain: ".school.example.edu", path: "/" },
+          { name: "cf_clearance", value: "other-site", domain: "other.example.edu", path: "/" },
+        ],
+      });
+
+      expect(session).toMatchObject({ userid: 7, sesskey: "sess", cookie: { value: "browser-cookie" } });
+      expect(cookieHeaders[0]).toContain("MoodleSession=browser-cookie");
+      expect(cookieHeaders[0]).toContain("aws-waf-token=waf-token");
+      expect(cookieHeaders[0]).not.toContain("cf_clearance");
+      expect((await readCachedSession(BASE_URL, { homeDir }))?.capturedCookies).toEqual([
+        { name: "aws-waf-token", value: "waf-token" },
+      ]);
+
+      setCapturedCookies([]);
+      const warm = await getAuthenticatedSession(BASE_URL, {
+        homeDir,
+        env: {},
+        fetch: vi.fn(async () => { throw new Error("warm cache should not fetch"); }) as unknown as typeof fetch,
+      });
+      expect(warm.fromCache).toBe(true);
+      expect(extraCookiePairs()).toEqual([{ name: "aws-waf-token", value: "waf-token" }]);
+    } finally {
+      setCapturedCookies([]);
+      setExtraCookies([]);
+    }
+  });
+
+  it("captures challenge cookies from the CLI browser cookie jar", async () => {
+    const homeDir = await mkdtemp(join(tmpdir(), "moodle-cli-auth-cdp-captcha-"));
+    setExtraCookies([]);
+    setCapturedCookies([]);
+    const cdpLogin = fakeCdp([
+      [cdpCookie("aws-waf-token", "waf-cdp")],
+      [cdpCookie("MoodleSession", "fresh-cookie"), cdpCookie("aws-waf-token", "waf-cdp")],
+    ]);
+    try {
+      const session = await getAuthenticatedSessionWithBrowserFallback(BASE_URL, {
+        homeDir,
+        env: {},
+        browserCookieProvider: async () => [],
+        validateSession: async (_baseUrl, cookie) =>
+          cookie.value === "fresh-cookie" ? { sesskey: "fresh-sess", userid: 9 } : null,
+        cdpLogin,
+      });
+
+      expect(session).toMatchObject({ userid: 9, sesskey: "fresh-sess" });
+      expect(extraCookiePairs()).toEqual([{ name: "aws-waf-token", value: "waf-cdp" }]);
+      expect((await readCachedSession(BASE_URL, { homeDir }))?.capturedCookies).toEqual([
+        { name: "aws-waf-token", value: "waf-cdp" },
+      ]);
+    } finally {
+      setCapturedCookies([]);
+      setExtraCookies([]);
+    }
   });
 
   it("signs in through the CLI browser when no session is available", async () => {
