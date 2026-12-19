@@ -1,4 +1,5 @@
 import { isSiteUrl } from "./site-root.js";
+import { extraCookiePairs } from "./extra-cookies.js";
 
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -35,7 +36,10 @@ export async function fetchWithSession(
     }
     headers.delete("cookie");
     // Matches the cookie's own scope: Moodle sets its path to the install path.
-    if (isSiteUrl(siteRoot, url)) headers.set("cookie", `${cookie.name}=${cookie.value}`);
+    if (isSiteUrl(siteRoot, url)) {
+      const extra = extraCookiePairs().map(pair => `${pair.name}=${pair.value}`).join("; ");
+      headers.set("cookie", extra ? `${cookie.name}=${cookie.value}; ${extra}` : `${cookie.name}=${cookie.value}`);
+    }
     if (url.origin !== initialOrigin) {
       headers.delete("authorization");
       headers.delete("proxy-authorization");

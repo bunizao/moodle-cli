@@ -214,7 +214,15 @@ export function buildProgram(io: CliIO = {}): Command {
     set busy(value: boolean) { if (value) settle(); busy = value; },
     screen,
     count,
-    baseUrl: async () => (await (await import("./config.js")).loadConfig(configOptions())).baseUrl,
+    baseUrl: async () => {
+      const [{ loadConfig }, { setExtraCookies, parseExtraCookies }] = await Promise.all([
+        import("./config.js"),
+        import("./extra-cookies.js"),
+      ]);
+      const config = await loadConfig(configOptions());
+      setExtraCookies(parseExtraCookies(config.cookies));
+      return config.baseUrl;
+    },
     getClient: async (override?: { noCache?: boolean }) => {
       if (!runtime.client || override?.noCache) {
         const loadingAuth = beginLoading();
@@ -1732,8 +1740,10 @@ function pickUnit(io: CliIO, ui: Ui, args: readonly string[] = []): ArgumentFill
   };
 
   async function selectUnit(spin: ReturnType<Ui["spinner"]>): Promise<string> {
-    const [{ loadConfig }, { createMoodleClient }] = await Promise.all([import("./config.js"), import("./client.js")]);
-    const { baseUrl } = await loadConfig({ env: io.env, cwd: io.cwd, homeDir: io.homeDir, stdin: io.stdin, stderr: (io.stderr ?? process.stderr) as NodeJS.WritableStream, fetch: io.fetchImpl });
+    const [{ loadConfig }, { createMoodleClient }, { setExtraCookies, parseExtraCookies }] = await Promise.all([import("./config.js"), import("./client.js"), import("./extra-cookies.js")]);
+    const loaded = await loadConfig({ env: io.env, cwd: io.cwd, homeDir: io.homeDir, stdin: io.stdin, stderr: (io.stderr ?? process.stderr) as NodeJS.WritableStream, fetch: io.fetchImpl });
+    const { baseUrl } = loaded;
+    setExtraCookies(parseExtraCookies(loaded.cookies));
     const client = await createMoodleClient(baseUrl, {
       env: io.env,
       fetchImpl: io.fetchImpl,
