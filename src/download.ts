@@ -1,4 +1,5 @@
 import { storedPath, pathSegment, fileNameSegment } from "./file-paths.js";
+import { contentDispositionFilename } from "./content-disposition.js";
 import { createReadStream, createWriteStream } from "node:fs";
 import { link, lstat, mkdir, rename, unlink } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
@@ -729,24 +730,6 @@ export function chooseUpstreamFilename(resolved: ResolvedDownload): string {
     }
   }
   throw new NotFoundError("Moodle did not provide a safe filename.", "Pass an exact local file path with --dest.");
-}
-
-function contentDispositionFilename(value: string | null): string | undefined {
-  if (!value) return undefined;
-  const extended = value.match(/filename\*\s*=\s*([^;]+)/iu)?.[1]?.trim().replace(/^"|"$/gu, "");
-  if (extended) {
-    const encoded = extended.replace(/^[^']*'[^']*'/u, "");
-    try {
-      return decodeURIComponent(encoded);
-    } catch {
-      return encoded;
-    }
-  }
-  const quoted = value.match(/filename\s*=\s*"((?:\\.|[^"])*)"/iu)?.[1];
-  if (quoted !== undefined) {
-    return quoted.replace(/\\([\\"])/gu, "$1");
-  }
-  return value.match(/filename\s*=\s*([^;]+)/iu)?.[1]?.trim();
 }
 
 function urlFilename(value: string): string | undefined {

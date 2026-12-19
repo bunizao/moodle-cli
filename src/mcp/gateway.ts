@@ -1,5 +1,6 @@
 import { parse } from "node-html-parser";
 
+import { contentDispositionFilename } from "../content-disposition.js";
 import type { SubmissionReceipt, SubmitLocalFilesRequest } from "../moodle-assign-core.js";
 import type {
   Activity,
@@ -389,22 +390,6 @@ function contentCharset(response: Response): string | undefined {
   const header = response.headers.get("content-type");
   if (!header) return undefined;
   return /;\s*charset\s*=\s*"?([^";\s]+)"?/iu.exec(header)?.[1]?.trim().toLowerCase() || undefined;
-}
-
-function contentDispositionFilename(value: string | null): string | undefined {
-  if (!value) return undefined;
-  const extended = value.match(/filename\*\s*=\s*([^;]+)/iu)?.[1]?.trim().replace(/^"|"$/gu, "");
-  if (extended) {
-    const encoded = extended.replace(/^[^']*'[^']*'/u, "");
-    try {
-      return decodeURIComponent(encoded);
-    } catch {
-      return encoded;
-    }
-  }
-  const quoted = value.match(/filename\s*=\s*"((?:\\.|[^"])*)"/iu)?.[1];
-  if (quoted !== undefined) return quoted.replace(/\\([\\"])/gu, "$1");
-  return value.match(/filename\s*=\s*([^;]+)/iu)?.[1]?.trim();
 }
 
 function urlFilename(value: string): string | undefined {

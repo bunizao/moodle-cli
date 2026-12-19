@@ -1,4 +1,5 @@
 import { htmlToStructuredContent } from "./html-utils.js";
+import { decodeHeaderText } from "./content-disposition.js";
 import { mapLimit } from "./concurrency.js";
 import { listConversations, getConversation, sendMessage, markConversationRead } from "./moodle-messages-core.js";
 import { readCalendar, readCalendarMonth, calendarMonthOf } from "./moodle-calendar-core.js";
@@ -1176,7 +1177,7 @@ export class MoodleClientCore {
       const disposition = response.headers.get("content-disposition") ?? "";
       const encodedName = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/iu)?.[1];
       const plainName = disposition.match(/filename\s*=\s*"([^"\r\n]+)"/iu)?.[1] || disposition.match(/filename\s*=\s*([^;\r\n]+)/iu)?.[1];
-      let filename = plainName || new URL(finalUrl).pathname.split("/").at(-1) || `resource-${id}`;
+      let filename = (plainName && decodeHeaderText(plainName)) || new URL(finalUrl).pathname.split("/").at(-1) || `resource-${id}`;
       try { filename = decodeURIComponent(encodedName || filename); } catch { /* Keep the server's undecoded filename. */ }
       filename = filename.split(/[\\/]/u).at(-1) || `resource-${id}`;
       await response.body?.cancel();
