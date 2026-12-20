@@ -46,7 +46,7 @@
     "@bunizao/cli-kit": "^0.12.0",
     "@steipete/sweet-cookie": "^0.4.0",
     "commander": "^13.1.0",
-    "node-html-parser": "^7.0.1",
+    "node-html-parser": "^9.0.22",
     "yaml": "^2.8.0",
     "zod": "^4.0.5"
   },
