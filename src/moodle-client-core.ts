@@ -4,6 +4,7 @@ import { listConversations, getConversation, sendMessage, markConversationRead }
 import { readCalendar, readCalendarMonth, calendarMonthOf } from "./moodle-calendar-core.js";
 import { resolveUnit } from "./resolve.js";
 import { fetchWithSession } from "./session-fetch.js";
+import type { ExtraCookie } from "./extra-cookies.js";
 import {
   AJAX_SERVICE_PATH,
   ASSIGN_VIEW_PATH,
@@ -212,6 +213,7 @@ const READ_CACHE_TTL_MS = {
 export interface MoodleClientCoreOptions {
   fetchImpl?: typeof fetch;
   cookie: MoodleSessionCookie;
+  extraCookies?: ExtraCookie[];
   pageContext?: PageContext;
   sesskey?: string;
   userid?: number;
@@ -225,7 +227,7 @@ export interface MoodleClientCoreOptions {
   errorAdapter?: MoodleClientErrorAdapter;
   clearSessionCache?: () => Promise<void>;
   writeSessionCache?: (session: MoodleClientSessionSnapshot) => Promise<void>;
-  onLoginRequired?: () => Promise<{ cookie: MoodleSessionCookie; pageContext: PageContext }>;
+  onLoginRequired?: () => Promise<{ cookie: MoodleSessionCookie; pageContext: PageContext; extraCookies?: ExtraCookie[] }>;
   /** Invoked when a session cookie is still rejected after reauthentication retry (no retry remaining). */
   onSessionRejected?: (cookie: MoodleSessionCookie) => Promise<void> | void;
 }
@@ -275,13 +277,14 @@ export class MoodleClientCore {
   private readonly unavailableListeners = new Set<(name: string) => void>();
   private fetchImpl: typeof fetch;
   private cookie: MoodleSessionCookie;
+  private extraCookies: ExtraCookie[];
   private sesskey: string | null;
   private userid: number | null;
   private userInfo: UserInfo | null;
   private clearSessionCache?: () => Promise<void>;
   private writeSessionCache?: (session: MoodleClientSessionSnapshot) => Promise<void>;
   private readonly errors: MoodleClientErrorAdapter;
-  private onLoginRequired?: () => Promise<{ cookie: MoodleSessionCookie; pageContext: PageContext }>;
+  private onLoginRequired?: () => Promise<{ cookie: MoodleSessionCookie; pageContext: PageContext; extraCookies?: ExtraCookie[] }>;
   private onSessionRejected?: (cookie: MoodleSessionCookie) => Promise<void> | void;
   // Reads run in parallel and Moodle rejects them all at once; they must share one
   // reauthentication. The generation tells a late rejection that a newer session exists.
@@ -322,6 +325,7 @@ export class MoodleClientCore {
       : undefined;
     this.fetchImpl = resolvedOptions.fetchImpl ?? ((input, init) => fetch(input, init));
     this.cookie = resolvedOptions.cookie;
+    this.extraCookies = resolvedOptions.extraCookies ?? [];
     this.sesskey = resolvedOptions.pageContext?.sesskey ?? resolvedOptions.sesskey ?? null;
     this.userid = resolvedOptions.pageContext?.user_info.userid ?? resolvedOptions.userid ?? null;
     this.userInfo = resolvedOptions.pageContext?.user_info
@@ -1450,7 +1454,7 @@ export class MoodleClientCore {
         cookie: `${sentCookie.name}=${sentCookie.value}`,
       },
       body: JSON.stringify(payload),
-    }, this.baseUrl, sentCookie, this.fetchImpl);
+    }, this.baseUrl, sentCookie, this.fetchImpl, this.extraCookies);
     if (isSiteLoginUrl(this.baseUrl, response.url)) {
       if (this.onLoginRequired && allowRetry) {
         await this.reauthenticate(sentGeneration);
@@ -1524,7 +1528,7 @@ export class MoodleClientCore {
   private async requestAbsoluteInternal(url: string, init: RequestInit, allowRetry: boolean, allowErrorStatus = false): Promise<Response> {
     const sentGeneration = this.authGeneration;
     const sentCookie = this.cookie;
-    const response = await fetchWithSession(url, init, this.baseUrl, sentCookie, this.fetchImpl);
+    const response = await fetchWithSession(url, init, this.baseUrl, sentCookie, this.fetchImpl, this.extraCookies);
     if (isSiteLoginUrl(this.baseUrl, response.url)) {
       if (this.onLoginRequired && allowRetry) {
         await this.reauthenticate(sentGeneration);
@@ -1732,6 +1736,7 @@ export class MoodleClientCore {
     this.authGeneration += 1;
     const nextAuthGen = this.authGeneration;
     this.cookie = auth.cookie;
+    if (auth.extraCookies) this.extraCookies = auth.extraCookies;
     this.applyContext(auth.pageContext);
     this.siteInfoCache = undefined;
     this.labels = undefined;

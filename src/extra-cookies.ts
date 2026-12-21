@@ -3,9 +3,6 @@ export interface ExtraCookie {
   value: string;
 }
 
-let configuredCookies: ExtraCookie[] = [];
-let capturedCookies: ExtraCookie[] = [];
-
 // Cookies set by common bot-protection and captcha layers. The browser that
 // signed in already passed their challenge, so reusing the cookies lets the
 // CLI's own requests through the same gate.
@@ -30,30 +27,31 @@ export function isCaptchaCookieName(name: string): boolean {
   return CHALLENGE_COOKIE_PATTERNS.some((pattern) => pattern.test(name));
 }
 
-export function setExtraCookies(cookies: readonly ExtraCookie[]): void {
-  configuredCookies = cookies.filter((cookie) => cookie.name && cookie.value);
+/** Configured cookies win over auto-captured ones with the same name. */
+export function mergeExtraCookies(
+  configured: readonly ExtraCookie[] | undefined,
+  captured: readonly ExtraCookie[] | undefined,
+): ExtraCookie[] {
+  const merged = new Map<string, ExtraCookie>();
+  for (const cookie of configured ?? []) {
+    if (cookie.name && cookie.value) merged.set(cookie.name, { name: cookie.name, value: cookie.value });
+  }
+  for (const cookie of captured ?? []) {
+    if (cookie.name && cookie.value && !merged.has(cookie.name)) {
+      merged.set(cookie.name, { name: cookie.name, value: cookie.value });
+    }
+  }
+  return [...merged.values()];
 }
 
-export function setCapturedCookies(cookies: readonly ExtraCookie[]): void {
+export function captureExtraCookies(cookies: readonly ExtraCookie[]): ExtraCookie[] {
   const unique = new Map<string, ExtraCookie>();
   for (const cookie of cookies) {
     if (cookie.name && cookie.value && isCaptchaCookieName(cookie.name)) {
       unique.set(cookie.name, { name: cookie.name, value: cookie.value });
     }
   }
-  capturedCookies = [...unique.values()];
-}
-
-export function capturedExtraCookies(): ExtraCookie[] {
-  return capturedCookies.map((cookie) => ({ ...cookie }));
-}
-
-export function extraCookiePairs(): ExtraCookie[] {
-  const byName = new Map<string, ExtraCookie>();
-  for (const cookie of capturedCookies) byName.set(cookie.name, cookie);
-  // An explicitly configured value wins over one auto-captured from a browser.
-  for (const cookie of configuredCookies) byName.set(cookie.name, cookie);
-  return [...byName.values()];
+  return [...unique.values()];
 }
 
 export function parseExtraCookies(value: unknown): ExtraCookie[] {

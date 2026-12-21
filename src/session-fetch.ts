@@ -1,5 +1,5 @@
 import { isSiteUrl } from "./site-root.js";
-import { extraCookiePairs } from "./extra-cookies.js";
+import type { ExtraCookie } from "./extra-cookies.js";
 
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -11,6 +11,7 @@ export async function fetchWithSession(
   siteRoot: string,
   cookie: { name: string; value: string },
   fetchImpl: typeof fetch = (url, options) => fetch(url, options),
+  extraCookies: readonly ExtraCookie[] = [],
 ): Promise<Response> {
   let url = new URL(input);
   const initialOrigin = url.origin;
@@ -37,8 +38,13 @@ export async function fetchWithSession(
     headers.delete("cookie");
     // Matches the cookie's own scope: Moodle sets its path to the install path.
     if (isSiteUrl(siteRoot, url)) {
-      const extra = extraCookiePairs().map(pair => `${pair.name}=${pair.value}`).join("; ");
-      headers.set("cookie", extra ? `${cookie.name}=${cookie.value}; ${extra}` : `${cookie.name}=${cookie.value}`);
+      const pairs = new Map<string, string>();
+      for (const pair of extraCookies) {
+        if (pair.name && pair.value) pairs.set(pair.name, pair.value);
+      }
+      // The session cookie is authoritative if a configured cookie shares its name.
+      pairs.set(cookie.name, cookie.value);
+      headers.set("cookie", [...pairs].map(([name, value]) => `${name}=${value}`).join("; "));
     }
     if (url.origin !== initialOrigin) {
       headers.delete("authorization");

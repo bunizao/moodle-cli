@@ -1,19 +1,13 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
-  extraCookiePairs,
+  captureExtraCookies,
   isCaptchaCookieName,
+  mergeExtraCookies,
   parseCaptchaCookies,
   parseExtraCookies,
-  setCapturedCookies,
-  setExtraCookies,
 } from "../src/extra-cookies.js";
 import { fetchWithSession } from "../src/session-fetch.js";
-
-afterEach(() => {
-  setExtraCookies([]);
-  setCapturedCookies([]);
-});
 
 describe("extra cookies", () => {
   it("parses configured cookies from a map or a cookie header string", () => {
@@ -54,20 +48,27 @@ describe("extra cookies", () => {
   });
 
   it("keeps only challenge cookies from a grab and lets configured values win", () => {
-    setCapturedCookies([
+    const captured = captureExtraCookies([
       { name: "MoodleSession", value: "ignore" },
       { name: "aws-waf-token", value: "captured" },
       { name: "cf_clearance", value: "cf" },
     ]);
-    setExtraCookies([
-      { name: "aws-waf-token", value: "configured" },
-      { name: "custom", value: "1" },
-    ]);
+    const merged = mergeExtraCookies(
+      [
+        { name: "aws-waf-token", value: "configured" },
+        { name: "custom", value: "1" },
+      ],
+      captured,
+    );
 
-    expect(extraCookiePairs()).toEqual([
-      { name: "aws-waf-token", value: "configured" },
+    expect(captured).toEqual([
+      { name: "aws-waf-token", value: "captured" },
       { name: "cf_clearance", value: "cf" },
+    ]);
+    expect(merged).toEqual([
+      { name: "aws-waf-token", value: "configured" },
       { name: "custom", value: "1" },
+      { name: "cf_clearance", value: "cf" },
     ]);
   });
 
@@ -81,8 +82,10 @@ describe("extra cookies", () => {
   });
 
   it("sends extra cookies alongside the session cookie on same-site requests", async () => {
-    setExtraCookies([{ name: "cf_clearance", value: "cf" }]);
-    setCapturedCookies([{ name: "aws-waf-token", value: "waf" }]);
+    const extraCookies = mergeExtraCookies(
+      [{ name: "cf_clearance", value: "cf" }],
+      captureExtraCookies([{ name: "aws-waf-token", value: "waf" }]),
+    );
     let sent = "";
     const fetcher = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
       sent = new Headers(init?.headers).get("cookie") ?? "";
@@ -95,6 +98,7 @@ describe("extra cookies", () => {
       "https://school.example.edu",
       { name: "MoodleSession", value: "session" },
       fetcher as unknown as typeof fetch,
+      extraCookies,
     );
 
     expect(sent.split("; ").sort()).toEqual(["MoodleSession=session", "aws-waf-token=waf", "cf_clearance=cf"].sort());
