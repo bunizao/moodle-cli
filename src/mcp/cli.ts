@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { getAuthenticatedSession } from "../auth.js";
 import { createMoodleClient } from "../client.js";
 import { loadConfig, type MoodleConfig } from "../config.js";
-import { parseExtraCookies } from "../extra-cookies.js";
+import { parseSiteCookies } from "../extra-cookies.js";
 import { ENV_MOODLE_SESSION, ENV_MOODLE_TOKEN } from "../constants.js";
 import { AuthError, UsageError } from "../errors.js";
 import { getAuthStatus } from "../keepalive.js";
@@ -575,7 +575,7 @@ class DefaultMcpCommandService implements McpCommandService {
       env: this.options.env,
       fetchImpl: this.options.fetchImpl,
       homeDir: this.homeDirectory,
-      extraCookies: parseExtraCookies(config.cookies),
+      extraCookies: parseSiteCookies(config.cookies, config.baseUrl),
     });
     const server = createMoodleMcpServer(createMoodleGateway(client), { version: VERSION });
     await serveMoodleMcpStdio(server, { input: stdin, output: stdout });
@@ -725,7 +725,7 @@ class DefaultMcpCommandService implements McpCommandService {
       },
       fetch: this.options.fetchImpl,
       homeDir: this.homeDirectory,
-      extraCookies: parseExtraCookies(config.cookies),
+      extraCookies: parseSiteCookies(config.cookies, config.baseUrl),
       noCache: true,
     });
     const [receipt, credentials] = await Promise.all([

@@ -172,12 +172,12 @@ export function buildProgram(io: CliIO = {}): Command {
   // Load the site address and its configured cookies together so they stay
   // bound to this site and the clients created for it.
   const loadSite = async (): Promise<{ baseUrl: string; extraCookies: ExtraCookie[] }> => {
-    const [{ loadConfig }, { parseExtraCookies }] = await Promise.all([
+    const [{ loadConfig }, { parseSiteCookies }] = await Promise.all([
       import("./config.js"),
       import("./extra-cookies.js"),
     ]);
     const config = await loadConfig(configOptions());
-    return { baseUrl: config.baseUrl, extraCookies: parseExtraCookies(config.cookies) };
+    return { baseUrl: config.baseUrl, extraCookies: parseSiteCookies(config.cookies, config.baseUrl) };
   };
   // One animated spinner for the whole command, however many request batches run.
   // Batches arrive a few milliseconds apart, so ending it between them reads as flicker;
@@ -1757,12 +1757,12 @@ function pickUnit(io: CliIO, ui: Ui, args: readonly string[] = []): ArgumentFill
   };
 
   async function selectUnit(spin: ReturnType<Ui["spinner"]>): Promise<string> {
-    const [{ loadConfig }, { createMoodleClient }, { parseExtraCookies }] = await Promise.all([import("./config.js"), import("./client.js"), import("./extra-cookies.js")]);
+    const [{ loadConfig }, { createMoodleClient }, { parseSiteCookies }] = await Promise.all([import("./config.js"), import("./client.js"), import("./extra-cookies.js")]);
     const loaded = await loadConfig({ env: io.env, cwd: io.cwd, homeDir: io.homeDir, stdin: io.stdin, stderr: (io.stderr ?? process.stderr) as NodeJS.WritableStream, fetch: io.fetchImpl });
     const { baseUrl } = loaded;
     const client = await createMoodleClient(baseUrl, {
       env: io.env,
-      extraCookies: parseExtraCookies(loaded.cookies),
+      extraCookies: parseSiteCookies(loaded.cookies, baseUrl),
       fetchImpl: io.fetchImpl,
       homeDir: io.homeDir,
       enableReadCache: !io.fetchImpl || io.homeDir !== undefined,

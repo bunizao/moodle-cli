@@ -91,13 +91,9 @@ describe("pasted cookie login", () => {
       { homeDir, validateSession: async () => ({ sesskey: "sess", userid: 11 }) },
     );
 
-    expect(session.capturedCookies).toEqual([
-      { name: "aws-waf-token", value: "waf-token" },
-      { name: "cf_clearance", value: "cf-token" },
-    ]);
+    expect(session.capturedCookies).toEqual([{ name: "aws-waf-token", value: "waf-token" }]);
     expect((await readCachedSession(BASE_URL, { homeDir }))?.capturedCookies).toEqual([
       { name: "aws-waf-token", value: "waf-token" },
-      { name: "cf_clearance", value: "cf-token" },
     ]);
   });
 });
@@ -637,7 +633,7 @@ describe("config and session cache", () => {
       const cwd = join(root, label);
       const homeDir = join(root, `home-${label}`);
       await mkdir(cwd, { recursive: true });
-      await writeFile(join(cwd, "config.yaml"), `base_url: ${site}\ncookies:\n  cf_clearance: config-${label}\n`);
+      await writeFile(join(cwd, "config.yaml"), `base_url: ${site}\ncookies:\n  "${site}":\n    cf_clearance: config-${label}\n`);
       await writeCachedSession(
         { baseUrl: site, cookieName: "MoodleSession", cookieValue: `session-${label}`, sesskey: "sess", userid: 7, savedAt: Date.now() },
         { homeDir },
@@ -678,6 +674,84 @@ describe("config and session cache", () => {
     expect(second.code).toBe(0);
     expect(second.headers.every((header) => header.includes("cf_clearance=config-b"))).toBe(true);
     expect(second.headers.every((header) => !header.includes("config-a"))).toBe(true);
+  });
+
+  it("switches configured cookies when moodle auth site changes the saved site", async () => {
+    const root = await mkdtemp(join(tmpdir(), "moodle-cli-auth-site-cookies-"));
+    const homeDir = join(root, "home");
+    const siteA = "https://a.example.edu";
+    const siteB = "https://b.example.edu";
+    const configPath = join(homeDir, ".config/moodle-cli/config.yaml");
+    await mkdir(dirname(configPath), { recursive: true });
+    await writeFile(configPath, [
+      `base_url: ${siteA}`,
+      "cookies:",
+      `  "${siteA}":`,
+      "    cf_clearance: config-a",
+      `  "${siteB}":`,
+      "    cf_clearance: config-b",
+      "",
+    ].join("\n"));
+
+    const runUser = async (site: string, cookieValue: string) => {
+      await writeCachedSession(
+        { baseUrl: site, cookieName: "MoodleSession", cookieValue, sesskey: "sess", userid: 7, savedAt: Date.now() },
+        { homeDir },
+      );
+      const headers: string[] = [];
+      const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        headers.push(new Headers(init?.headers).get("cookie") ?? "");
+        if (url === `${site}/my/`) {
+          return new Response('<script>M.cfg = {"sesskey":"sess","userId":7,"language":"en"};</script><body data-user-id="7"><span class="userfullname">Alice</span></body>', {
+            status: 200,
+            headers: { "content-type": "text/html" },
+          });
+        }
+        if (init?.method === "POST" && url.includes("/lib/ajax/service.php")) {
+          return jsonResponse([{ error: false, data: { userid: 7, username: "alice", fullname: "Alice", sitename: "Campus", siteurl: site } }]);
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      });
+      const code = await runCli(["node", "moodle", "user", "--json"], {
+        cwd: homeDir,
+        homeDir,
+        env: {},
+        fetchImpl,
+        stdout: buffer(),
+        stderr: buffer(),
+        stdin: { isTTY: false } as NodeJS.ReadStream,
+      });
+      return { code, headers };
+    };
+
+    const before = await runUser(siteA, "session-a");
+    expect(before.code).toBe(0);
+    expect(before.headers.length).toBeGreaterThan(0);
+    expect(before.headers.every((header) => header.includes("cf_clearance=config-a"))).toBe(true);
+    expect(before.headers.every((header) => !header.includes("config-b"))).toBe(true);
+
+    const discoverFetch = vi.fn(async (input: RequestInfo | URL) =>
+      String(input).startsWith(`${siteB}/lib/ajax/service-nologin.php`)
+        ? Response.json([{ error: false, data: { wwwroot: siteB, sitename: "Other" } }])
+        : new Response("Not found", { status: 404 }));
+    const siteCode = await runCli(["node", "moodle", "auth", "site", `${siteB}/course/view.php?id=1`, "--json"], {
+      cwd: homeDir,
+      homeDir,
+      env: {},
+      fetchImpl: discoverFetch as unknown as typeof fetch,
+      stdin: { isTTY: false } as NodeJS.ReadStream,
+      stdout: buffer(),
+      stderr: buffer(),
+    });
+    expect(siteCode).toBe(0);
+    expect(await readFile(configPath, "utf8")).toContain(`base_url: ${siteB}`);
+
+    const after = await runUser(siteB, "session-b");
+    expect(after.code).toBe(0);
+    expect(after.headers.length).toBeGreaterThan(0);
+    expect(after.headers.every((header) => header.includes("cf_clearance=config-b"))).toBe(true);
+    expect(after.headers.every((header) => !header.includes("config-a"))).toBe(true);
   });
 
   it("scopes extra cookies to their site and client", async () => {

@@ -1,30 +1,16 @@
+import { sameSiteRoot } from "./site-root.js";
+
 export interface ExtraCookie {
   name: string;
   value: string;
 }
 
-// Cookies set by common bot-protection and captcha layers. The browser that
-// signed in already passed their challenge, so reusing the cookies lets the
-// CLI's own requests through the same gate.
-const CHALLENGE_COOKIE_PATTERNS: readonly RegExp[] = [
-  /^aws-waf-token$/iu, // AWS WAF
-  /^cf_clearance$/iu, // Cloudflare
-  /^__(?:cf_bm|cfruid)$/iu,
-  /^cf_chl_[a-z0-9_]+$/iu,
-  /^_abck$/iu, // Akamai Bot Manager
-  /^ak_bmsc$/iu,
-  /^bm_(?:sz|sv)$/iu,
-  /^_px\d+$/iu, // PerimeterX / HUMAN
-  /^(?:_pxvid|pxhd)$/iu,
-  /^datadome$/iu, // DataDome
-  /^_GRECAPTCHA$/iu, // reCAPTCHA
-  /^hmt_id$/iu, // hCaptcha
-  /^incap_ses_\w+$/iu, // Imperva / Incapsula
-  /^visid_incap_\w+$/iu,
-];
-
+// AWS WAF's challenge cookie is the only protection confirmed to accept the
+// browser-issued token from CLI requests. Vendor cookies tied to the browser
+// that earned them (such as Cloudflare's cf_clearance) are intentionally not
+// captured automatically; users can still supply them explicitly in config.
 export function isCaptchaCookieName(name: string): boolean {
-  return CHALLENGE_COOKIE_PATTERNS.some((pattern) => pattern.test(name));
+  return /^aws-waf-token$/iu.test(name);
 }
 
 /** Configured cookies win over auto-captured ones with the same name. */
@@ -52,6 +38,19 @@ export function captureExtraCookies(cookies: readonly ExtraCookie[]): ExtraCooki
     }
   }
   return [...unique.values()];
+}
+
+/**
+ * Read cookies configured for `baseUrl` from a site-keyed map:
+ * `{ "https://site.example.edu": { name: "value" } }` or a `"name=value; ..."` string.
+ * Config cookies never apply to a different site after `moodle auth site` changes it.
+ */
+export function parseSiteCookies(value: unknown, baseUrl: string): ExtraCookie[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  for (const [site, cookies] of Object.entries(value as Record<string, unknown>)) {
+    if (sameSiteRoot(site, baseUrl)) return parseExtraCookies(cookies);
+  }
+  return [];
 }
 
 export function parseExtraCookies(value: unknown): ExtraCookie[] {
