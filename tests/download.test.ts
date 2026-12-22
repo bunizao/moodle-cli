@@ -16,6 +16,8 @@ import { formatDownloadResult } from "../src/formatters.js";
 const downloadMoodleFile = async (...args: Parameters<typeof downloadMoodleFiles>) => (await downloadMoodleFiles(...args)).files[0];
 
 const BASE_URL = "https://school.example.edu";
+// Headers arrive as Latin-1 byte strings; this is how raw UTF-8 from a server looks in them.
+const latin1Utf8 = (value: string) => Buffer.from(value, "utf8").toString("latin1");
 
 describe("Moodle file downloads", () => {
   it("streams a direct Moodle file to an explicit destination and returns a receipt", async () => {
@@ -117,6 +119,8 @@ describe("Moodle file downloads", () => {
     // \w is ASCII-only; a localized extension must not shrink to "report.".
     ["attachment; filename*=UTF-8''report.%E6%96%87%E6%A1%A3", "report.\u6587\u6863"],
     ['attachment; filename="notes.?"', "notes"],
+    // Moodle sends raw UTF-8 in filename="..."; fetch exposes the bytes as Latin-1.
+    [`attachment; filename="${latin1Utf8("Методичні вказівки № 1.docx")}"`, "Методичні вказівки № 1.docx"],
     [undefined, "fallback.pdf"],
   ])("selects a safe upstream filename from %s", async (disposition, expected) => {
     const directory = await mkdtemp(join(tmpdir(), "moodle-download-"));
