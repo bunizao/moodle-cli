@@ -1,6 +1,6 @@
 # moodle commands
 
-Generated from `moodle commands --json` for version 0.14.0.
+Generated from `moodle commands --json` for version 0.14.1.
 
 | Command | Description | Arguments | Options | Mutating |
 | --- | --- | --- | --- | --- |
