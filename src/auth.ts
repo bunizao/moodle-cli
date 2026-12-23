@@ -1,4 +1,10 @@
 import { fetchWithSession } from "./session-fetch.js";
+import {
+  captureExtraCookies,
+  mergeExtraCookies,
+  parseCaptchaCookies,
+  type ExtraCookie,
+} from "./extra-cookies.js";
 import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -39,6 +45,7 @@ export interface SessionValidation {
 export interface AuthenticatedSession extends SessionValidation {
   baseUrl: string;
   cookie: MoodleSessionCookie;
+  capturedCookies: ExtraCookie[];
   fromCache: boolean;
 }
 
@@ -57,6 +64,8 @@ export interface AuthOptions extends OktaSourceOptions {
   now?: () => number;
   nonInteractive?: boolean;
   onCookieWarnings?: (warnings: string[]) => void;
+  // Session-scoped cookies supplied by the site's configuration.
+  extraCookies?: ExtraCookie[];
   // Trade a genuinely new session for a durable mobile token, when the site
   // offers one. Opt-in so ordinary cold reads never make the extra call; the
   // login commands set it.
@@ -106,8 +115,10 @@ export async function getAuthenticatedSession(
   baseUrl: string,
   options: AuthOptions = {},
 ): Promise<AuthenticatedSession> {
+  let capturedCookies: ExtraCookie[] = [];
+  const validate = options.validateSession
+    ?? validateSessionWithFetch(options, () => mergeExtraCookies(options.extraCookies, capturedCookies));
   const envSession = loadSessionFromEnv(options.env);
-  const validate = options.validateSession ?? validateSessionWithFetch(options);
 
   if (envSession) {
     const context = await validate(baseUrl, envSession);
@@ -117,8 +128,8 @@ export async function getAuthenticatedSession(
         authFailureHint(baseUrl),
       );
     }
-    await refreshSessionCache(baseUrl, envSession, context, options);
-    return { baseUrl, cookie: envSession, ...context, fromCache: false };
+    const persistedCookies = await refreshSessionCache(baseUrl, envSession, context, options, capturedCookies);
+    return { baseUrl, cookie: envSession, capturedCookies: persistedCookies, ...context, fromCache: false };
   }
 
   const cached = await readCache(baseUrl, options);
@@ -130,7 +141,9 @@ export async function getAuthenticatedSession(
   // so wherever the instance supports the mobile service it is the best source.
   // Prefer it before reading the OS cookie store. readCachedSession honours
   // noCache, so an explicit fresh login never silently reuses the token.
-  const minted = await mintFromStoredToken(baseUrl, options, validate);
+  const minted = await mintFromStoredToken(baseUrl, options, validate, (cookies) => {
+    capturedCookies = cookies;
+  });
   if (minted) {
     return minted;
   }
@@ -144,23 +157,29 @@ export async function getAuthenticatedSession(
     },
   };
   const browserProvider = options.browserCookieProvider ?? defaultBrowserCookieProvider;
-  const browserCookies = matchingMoodleSessionCookies(await browserProvider(baseUrl, providerOptions), baseUrl);
+  const sampledCookies = await browserProvider(baseUrl, providerOptions);
+  capturedCookies = captureSiteCookies(baseUrl, sampledCookies);
+  const browserCookies = matchingMoodleSessionCookies(sampledCookies, baseUrl);
   const browserSession = await firstValidSession(baseUrl, browserCookies, validate);
   if (browserSession) {
-    await refreshSessionCache(baseUrl, browserSession.cookie, browserSession.context, options);
-    return { baseUrl, cookie: browserSession.cookie, ...browserSession.context, fromCache: false };
+    const persistedCookies = await refreshSessionCache(baseUrl, browserSession.cookie, browserSession.context, options, capturedCookies);
+    return { baseUrl, cookie: browserSession.cookie, capturedCookies: persistedCookies, ...browserSession.context, fromCache: false };
   }
 
   // Opt-in, and silent for anyone without `okta` installed.
   const { sessionFromOkta } = await import("./okta.js");
-  const oktaSession = await sessionFromOkta(loginUrl(baseUrl), options, (cookies) => firstValidSession(
-    baseUrl,
-    matchingMoodleSessionCookies(cookies.map((cookie) => ({ ...cookie, source: "okta" })), baseUrl),
-    validate,
-  ));
+  const oktaSession = await sessionFromOkta(loginUrl(baseUrl), options, (cookies) => {
+    const oktaCaptured = captureSiteCookies(baseUrl, cookies);
+    if (oktaCaptured.length) capturedCookies = oktaCaptured;
+    return firstValidSession(
+      baseUrl,
+      matchingMoodleSessionCookies(cookies.map((cookie) => ({ ...cookie, source: "okta" })), baseUrl),
+      validate,
+    );
+  });
   if (oktaSession) {
-    await refreshSessionCache(baseUrl, oktaSession.cookie, oktaSession.context, options);
-    return { baseUrl, cookie: oktaSession.cookie, ...oktaSession.context, fromCache: false };
+    const persistedCookies = await refreshSessionCache(baseUrl, oktaSession.cookie, oktaSession.context, options, capturedCookies);
+    return { baseUrl, cookie: oktaSession.cookie, capturedCookies: persistedCookies, ...oktaSession.context, fromCache: false };
   }
 
   // Every command lands here, so it must name the same cause as auth login does.
@@ -248,11 +267,13 @@ function toSessionCookie(cookie: CdpCookie): MoodleSessionCookie {
  * Sign in through a CLI-owned Chromium and read the resulting session over CDP.
  * A fresh MoodleSession appears before login on many sites (an anonymous
  * session), so presence alone is not enough: we validate a candidate only when
- * its value changes, which keeps the login to one dashboard check per real
- * cookie rather than one per poll.
+ * its value or the site's challenge cookies change, which keeps the login to
+ * one dashboard check per real cookie rather than one per poll.
  */
 async function loginViaCdp(baseUrl: string, options: BrowserLoginOptions): Promise<AuthenticatedSession> {
-  const validate = options.validateSession ?? validateSessionWithFetch(options);
+  let capturedCookies: ExtraCookie[] = [];
+  const validate = options.validateSession
+    ?? validateSessionWithFetch(options, () => mergeExtraCookies(options.extraCookies, capturedCookies));
   const cdp = options.cdpLogin ? null : await import("./cdp-login.js");
   const runCdp = options.cdpLogin ?? cdp!.loginWithCdp;
   const url = loginUrl(baseUrl);
@@ -268,10 +289,14 @@ async function loginViaCdp(baseUrl: string, options: BrowserLoginOptions): Promi
       env: options.env,
       onOpened: () => options.onBrowserOpened?.(url),
       isDone: async (cookies) => {
+        const mapped = cookies.map(toSessionCookie);
+        capturedCookies = captureSiteCookies(baseUrl, mapped);
         if (resolved) return true;
-        const top = matchingMoodleSessionCookies(cookies.map(toSessionCookie), baseUrl)[0];
-        if (!top || top.value === lastChecked) return false;
-        lastChecked = top.value;
+        const top = matchingMoodleSessionCookies(mapped, baseUrl)[0];
+        if (!top) return false;
+        const signature = `${top.value}\0${extraCookieSignature(capturedCookies)}`;
+        if (signature === lastChecked) return false;
+        lastChecked = signature;
         const context = await validate(baseUrl, top);
         if (context) {
           resolved = { cookie: top, context };
@@ -292,8 +317,14 @@ async function loginViaCdp(baseUrl: string, options: BrowserLoginOptions): Promi
   if (!session) {
     throw new AuthError(`Sign-in did not complete for ${baseUrl}.`, `Run: moodle auth login`);
   }
-  await refreshSessionCache(baseUrl, session.cookie, session.context, { ...options, noCache: false });
-  return { baseUrl, cookie: session.cookie, ...session.context, fromCache: false };
+  const persistedCookies = await refreshSessionCache(
+    baseUrl,
+    session.cookie,
+    session.context,
+    { ...options, noCache: false },
+    capturedCookies,
+  );
+  return { baseUrl, cookie: session.cookie, capturedCookies: persistedCookies, ...session.context, fromCache: false };
 }
 
 /**
@@ -329,13 +360,21 @@ export async function authenticateWithPastedCookie(
   if (!cookie) {
     throw new AuthError(`That is not a ${MOODLE_SESSION_COOKIE_PREFIX} cookie value.`, pastedCookieHint(baseUrl));
   }
-  const validate = options.validateSession ?? validateSessionWithFetch(options);
+  const capturedCookies = parseCaptchaCookies(raw);
+  const validate = options.validateSession
+    ?? validateSessionWithFetch(options, () => mergeExtraCookies(options.extraCookies, capturedCookies));
   const context = await validate(baseUrl, cookie);
   if (!context) {
     throw new AuthError(`The pasted cookie did not authenticate for ${baseUrl}.`, pastedCookieHint(baseUrl));
   }
-  await refreshSessionCache(baseUrl, cookie, context, { ...options, noCache: false });
-  return { baseUrl, cookie, ...context, fromCache: false };
+  const persistedCookies = await refreshSessionCache(
+    baseUrl,
+    cookie,
+    context,
+    { ...options, noCache: false },
+    capturedCookies,
+  );
+  return { baseUrl, cookie, capturedCookies: persistedCookies, ...context, fromCache: false };
 }
 
 export function pastedCookieHint(baseUrl: string): string {
@@ -383,6 +422,26 @@ export function matchingMoodleSessionCookies(cookies: MoodleSessionCookie[], bas
   return ranked
     .sort((left, right) => left.rank - right.rank || right.depth - left.depth || left.index - right.index)
     .map(({ cookie }) => cookie);
+}
+
+// Keep challenge cookies the browser already earned for this site. They are
+// scoped like the session cookie so cookies from other hosts are left out.
+function captureSiteCookies(
+  baseUrl: string,
+  cookies: ReadonlyArray<{ name: string; value: string; domain?: string; path?: string }>,
+): ExtraCookie[] {
+  const host = new URL(baseUrl).hostname.toLowerCase();
+  const sitePathWithSlash = `${siteRootPath(baseUrl)}/`;
+  return captureExtraCookies(cookies.filter((cookie) => {
+    if (!cookie.name || !cookie.value) return false;
+    if (cookieHostRank(cookie.domain, host) === null) return false;
+    const cookiePath = cookie.path || "/";
+    return sitePathWithSlash.startsWith(cookiePath.endsWith("/") ? cookiePath : `${cookiePath}/`);
+  }));
+}
+
+function extraCookieSignature(cookies: readonly ExtraCookie[]): string {
+  return cookies.map(({ name, value }) => `${name}=${value}`).sort().join(";");
 }
 
 export async function defaultBrowserCookieProvider(
@@ -582,7 +641,10 @@ export function parseSessionContext(html: string): SessionValidation | null {
   return { sesskey: decodeHtml(sesskey), userid: useridRaw ? Number(useridRaw) : 0 };
 }
 
-function validateSessionWithFetch(options: AuthOptions): SessionValidator {
+function validateSessionWithFetch(
+  options: AuthOptions,
+  extraCookies: () => readonly ExtraCookie[] = () => options.extraCookies ?? [],
+): SessionValidator {
   return async (baseUrl: string, cookie: MoodleSessionCookie): Promise<SessionValidation | null> => {
     const fetcher = options.fetch ?? globalThis.fetch;
     if (!fetcher) {
@@ -591,7 +653,7 @@ function validateSessionWithFetch(options: AuthOptions): SessionValidator {
 
     let response: Response;
     try {
-      response = await fetchWithSession(`${baseUrl}${DASHBOARD_PATH}`, {}, baseUrl, cookie, fetcher);
+      response = await fetchWithSession(`${baseUrl}${DASHBOARD_PATH}`, {}, baseUrl, cookie, fetcher, extraCookies());
     } catch (error) {
       // An unreachable site is not an expired cookie. Reporting it as one sends
       // the user off to log in again while the real fault is the connection.
@@ -631,7 +693,8 @@ async function firstValidSession(
 async function readCache(baseUrl: string, options: AuthOptions): Promise<AuthenticatedSession | null> {
   try {
     const cached = await readCachedSession(baseUrl, cacheOptions(options));
-    return cached ? cachedSessionToAuth(baseUrl, cached) : null;
+    if (!cached) return null;
+    return cachedSessionToAuth(baseUrl, cached);
   } catch {
     return null;
   }
@@ -642,7 +705,8 @@ async function refreshSessionCache(
   cookie: MoodleSessionCookie,
   context: SessionValidation,
   options: AuthOptions,
-): Promise<void> {
+  capturedCookies: readonly ExtraCookie[],
+): Promise<ExtraCookie[]> {
   const session: CachedSession = {
     baseUrl,
     cookieName: cookie.name,
@@ -652,6 +716,7 @@ async function refreshSessionCache(
     userid: context.userid,
     savedAt: (options.now ?? Date.now)(),
   };
+  let persistedCookies: ExtraCookie[] = [];
   try {
     // Keep what the previous session learned about this account: the services
     // the site disables, the dashboard profile, and the durable mobile token all
@@ -665,11 +730,14 @@ async function refreshSessionCache(
       if (previous.user) session.user = previous.user;
       if (previous.siteLabels) session.siteLabels = previous.siteLabels;
       if (previous.coursesCache) session.coursesCache = previous.coursesCache;
+      if (previous.capturedCookies?.length) persistedCookies = previous.capturedCookies;
       // Only carry forward a token that can actually renew. A token without a
       // privatetoken is useless for the autologin key, so dropping it lets the
       // capture below fetch a real one instead of pinning the dead value.
       if (previous.mobileToken?.privatetoken) session.mobileToken = previous.mobileToken;
     }
+    if (capturedCookies.length) persistedCookies = capturedCookies.map((cookie) => ({ ...cookie }));
+    if (persistedCookies.length) session.capturedCookies = persistedCookies;
     // A genuinely new cookie is worth one attempt to obtain a durable mobile
     // token; steady-state re-validation of the same cookie must not re-ask, and a
     // site already known not to offer the service is never probed again.
@@ -681,8 +749,9 @@ async function refreshSessionCache(
     }
     await writeCachedSession(session, cacheOptions(options));
   } catch {
-    return;
+    return persistedCookies;
   }
+  return persistedCookies;
 }
 
 /**
@@ -716,7 +785,7 @@ async function captureMobileToken(
  */
 export async function mintValidatedSession(
   baseUrl: string,
-  stored: Pick<CachedSession, "userid" | "mobileToken">,
+  stored: Pick<CachedSession, "userid" | "mobileToken" | "capturedCookies">,
   options: AuthOptions = {},
 ): Promise<{ cookie: MoodleSessionCookie; context: SessionValidation } | null> {
   if (!stored.mobileToken?.privatetoken) return null;
@@ -726,7 +795,8 @@ export async function mintValidatedSession(
   const minted = await mintSessionFromMobileToken(baseUrl, stored.userid, stored.mobileToken, fetchImpl).catch(() => null);
   if (!minted) return null;
   const cookie: MoodleSessionCookie = { name: minted.cookie.name, value: minted.cookie.value, source: minted.cookie.source };
-  const validate = options.validateSession ?? validateSessionWithFetch(options);
+  const validate = options.validateSession
+    ?? validateSessionWithFetch(options, () => mergeExtraCookies(options.extraCookies, stored.capturedCookies));
   const context = await validate(baseUrl, cookie);
   // A login/anonymous page also carries a sesskey but userid 0; accept the mint
   // only when it produced a genuine session for the same account.
@@ -739,6 +809,7 @@ async function mintFromStoredToken(
   baseUrl: string,
   options: AuthOptions,
   validate: SessionValidator,
+  onCapturedCookies: (cookies: ExtraCookie[]) => void,
 ): Promise<AuthenticatedSession | null> {
   let stored: CachedSession | null;
   try {
@@ -748,10 +819,12 @@ async function mintFromStoredToken(
     return null;
   }
   if (!stored?.mobileToken?.privatetoken) return null;
+  const capturedCookies = stored.capturedCookies ?? [];
+  onCapturedCookies(capturedCookies);
   const result = await mintValidatedSession(baseUrl, stored, { ...options, validateSession: validate });
   if (!result) return null;
-  await refreshSessionCache(baseUrl, result.cookie, result.context, options);
-  return { baseUrl, cookie: result.cookie, ...result.context, fromCache: false };
+  const persistedCookies = await refreshSessionCache(baseUrl, result.cookie, result.context, options, capturedCookies);
+  return { baseUrl, cookie: result.cookie, capturedCookies: persistedCookies, ...result.context, fromCache: false };
 }
 
 function cachedSessionToAuth(baseUrl: string, cached: CachedSession): AuthenticatedSession {
@@ -760,6 +833,7 @@ function cachedSessionToAuth(baseUrl: string, cached: CachedSession): Authentica
     cookie: { name: cached.cookieName, value: cached.cookieValue, source: cached.cookieSource ?? "cache" },
     sesskey: cached.sesskey,
     userid: cached.userid,
+    capturedCookies: cached.capturedCookies ?? [],
     fromCache: true,
   };
 }

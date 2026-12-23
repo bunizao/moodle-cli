@@ -40,6 +40,7 @@ import { realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { MoodleClient } from "./client.js";
+import type { ExtraCookie } from "./extra-cookies.js";
 import type { UpdateOffer } from "./update-check.js";
 import { isNewerVersion } from "./update-core.js";
 import { AuthError, CliError, ConfigError, UsageError, asNetworkError } from "./errors.js";
@@ -168,6 +169,16 @@ export function buildProgram(io: CliIO = {}): Command {
   const count = (key: "limit" | "days", local?: number, fallback?: number) => (program.opts()[key] as number | undefined) ?? local ?? fallback;
 
   const configOptions = () => ({ env: io.env, cwd: io.cwd, homeDir: io.homeDir, stdin: io.stdin, stderr: stderr as NodeJS.WritableStream, fetch: io.fetchImpl });
+  // Load the site address and its configured cookies together so they stay
+  // bound to this site and the clients created for it.
+  const loadSite = async (): Promise<{ baseUrl: string; extraCookies: ExtraCookie[] }> => {
+    const [{ loadConfig }, { parseSiteCookies }] = await Promise.all([
+      import("./config.js"),
+      import("./extra-cookies.js"),
+    ]);
+    const config = await loadConfig(configOptions());
+    return { baseUrl: config.baseUrl, extraCookies: parseSiteCookies(config.cookies, config.baseUrl) };
+  };
   // One animated spinner for the whole command, however many request batches run.
   // Batches arrive a few milliseconds apart, so ending it between them reads as flicker;
   // it waits a moment for the next batch and is settled before any output instead.
@@ -214,17 +225,19 @@ export function buildProgram(io: CliIO = {}): Command {
     set busy(value: boolean) { if (value) settle(); busy = value; },
     screen,
     count,
-    baseUrl: async () => (await (await import("./config.js")).loadConfig(configOptions())).baseUrl,
+    baseUrl: async () => (await loadSite()).baseUrl,
     getClient: async (override?: { noCache?: boolean }) => {
       if (!runtime.client || override?.noCache) {
         const loadingAuth = beginLoading();
-        let baseUrl: string;
         try {
-          baseUrl = await runtime.baseUrl();
+          const site = await loadSite();
+          let baseUrl = site.baseUrl;
+          const extraCookies = site.extraCookies;
           const { createMoodleClient } = await import("./client.js");
           const noCache = override?.noCache ?? Boolean(program.opts().cache === false);
           const connect = () => createMoodleClient(baseUrl, {
             env: io.env,
+            extraCookies,
             fetchImpl: async (input, init) => {
               const started = Date.now();
               const tty = beginLoading();
@@ -273,7 +286,7 @@ export function buildProgram(io: CliIO = {}): Command {
             // A person with no session is walked through the browser sign-in once; an agent gets the auth error.
             if (!(error instanceof AuthError) || !human()) throw error;
             settle();
-            await signIn(baseUrl);
+            await signIn(baseUrl, extraCookies);
             runtime.client = await connect();
           }
         } finally {
@@ -351,7 +364,7 @@ export function buildProgram(io: CliIO = {}): Command {
   const theme = (): Theme => createTheme(colorEnabled(stderr as { isTTY?: boolean }, io.env) && program.opts().color !== false);
 
   // First run on this machine: the wordmark, one note, then whichever sign-in the person picks.
-  const signIn = async (baseUrl: string): Promise<void> => {
+  const signIn = async (baseUrl: string, extraCookies: ExtraCookie[]): Promise<void> => {
     const [
       { signInInteractively },
       { browserCookieStores, cookieStoresBlocked },
@@ -364,7 +377,7 @@ export function buildProgram(io: CliIO = {}): Command {
       import("./keepalive.js"),
     ]);
     const ui = createUi({ input: io.stdin ?? process.stdin, output: stderr as Writable, interactive: true });
-    const auth = { env: io.env, fetch: io.fetchImpl, homeDir: io.homeDir, captureMobileToken: true };
+    const auth = { env: io.env, fetch: io.fetchImpl, homeDir: io.homeDir, extraCookies, captureMobileToken: true };
     runtime.busy = true;
     try {
       await signInInteractively(ui, {
@@ -375,7 +388,7 @@ export function buildProgram(io: CliIO = {}): Command {
         openInBrowser: async url => { if (!await openInBrowser(url)) throw new Error("Could not open the browser."); },
         readBrowserSession: () => getAuthenticatedSession(baseUrl, { ...auth, noCache: true, nonInteractive: true }),
         browserLogin: onBrowserOpened => getAuthenticatedSessionWithBrowserFallback(baseUrl, { ...auth, onBrowserOpened }),
-        pasteLogin: () => pasteLogin(baseUrl, true),
+        pasteLogin: () => pasteLogin(baseUrl, true, extraCookies),
         keepaliveInstalled: async () => (await keepaliveStatus(io.homeDir)).installed,
         installKeepalive: () => installKeepalive({ homeDir: io.homeDir }),
       });
@@ -1142,12 +1155,12 @@ export function buildProgram(io: CliIO = {}): Command {
 
   addOutputOptions(auth.command("status").description("Show cached session freshness and keepalive state.")).action(
     async (options: OutputCommandOptions) => {
-      const [baseUrl, { getAuthStatus }, { runtimeSupportsCookies }] = await Promise.all([
-        runtime.baseUrl(),
+      const [{ baseUrl, extraCookies }, { getAuthStatus }, { runtimeSupportsCookies }] = await Promise.all([
+        loadSite(),
         import("./keepalive.js"),
         import("./mcp/self-command.js"),
       ]);
-      const status = await getAuthStatus(baseUrl, { homeDir: io.homeDir, fetchImpl: io.fetchImpl });
+      const status = await getAuthStatus(baseUrl, { homeDir: io.homeDir, fetchImpl: io.fetchImpl, extraCookies });
       const cookieSqlite = runtimeSupportsCookies();
       const note = `Runtime: ${process.versions.bun ? "bun" : "node"} ${process.versions.bun ?? process.versions.node}; ${cookieSqlite ? "SQLite cookie support available" : "needs Node 22.13+ or Bun for browser SQLite"}. Run moodle doctor.`;
       await runtime.output({ ...status, runtime: note }, () => `${formatAuthStatus(status)}\n${note}`, options);
@@ -1200,7 +1213,7 @@ export function buildProgram(io: CliIO = {}): Command {
       .option("--no-okta", "Stop using the okta-auth CLI as a session source."),
   ).action(
     async (options: OutputCommandOptions & { paste?: boolean; okta?: boolean }) => {
-      const baseUrl = await runtime.baseUrl();
+      const { baseUrl, extraCookies } = await loadSite();
       const humanOutput = outputFormat(options, stdout) === "table";
       // A project's config can point base_url anywhere, so the first --okta for a
       // site is confirmed. The choice is remembered per site, in the user's config.
@@ -1212,11 +1225,12 @@ export function buildProgram(io: CliIO = {}): Command {
         await saveOktaConsent(baseUrl, options.okta, configOptions());
       }
       const session = options.paste
-        ? await pasteLogin(baseUrl, humanOutput)
+        ? await pasteLogin(baseUrl, humanOutput, extraCookies)
         : await (await import("./auth.js")).getAuthenticatedSessionWithBrowserFallback(baseUrl, {
           env: io.env,
           fetch: io.fetchImpl,
           homeDir: io.homeDir,
+          extraCookies,
           okta: options.okta,
           captureMobileToken: true,
           onBrowserOpened: humanOutput
@@ -1229,7 +1243,7 @@ export function buildProgram(io: CliIO = {}): Command {
     },
   );
 
-  async function pasteLogin(baseUrl: string, humanOutput: boolean) {
+  async function pasteLogin(baseUrl: string, humanOutput: boolean, extraCookies: ExtraCookie[] = []) {
     const [{ readSecretLine }, { authenticateWithPastedCookie }] = await Promise.all([
       import("./secret-input.js"),
       import("./auth.js"),
@@ -1242,7 +1256,13 @@ export function buildProgram(io: CliIO = {}): Command {
     if (raw === null) {
       throw new CliError("cancelled", "Login cancelled.");
     }
-    return authenticateWithPastedCookie(baseUrl, raw, { env: io.env, fetch: io.fetchImpl, homeDir: io.homeDir, captureMobileToken: true });
+    return authenticateWithPastedCookie(baseUrl, raw, {
+      env: io.env,
+      fetch: io.fetchImpl,
+      homeDir: io.homeDir,
+      extraCookies,
+      captureMobileToken: true,
+    });
   }
 
   const keepalive = addOutputOptions(
@@ -1251,8 +1271,13 @@ export function buildProgram(io: CliIO = {}): Command {
       .description("Renew the Moodle session once; used by the background keepalive agent.").summary("Renew the session once")
       .option("--no-renew", "Only touch the session; skip re-login when it is expired."),
   ).action(async (options: OutputCommandOptions & { renew: boolean }) => {
-    const [baseUrl, { keepAliveOnce }] = await Promise.all([runtime.baseUrl(), import("./keepalive.js")]);
-    const result = await keepAliveOnce(baseUrl, { homeDir: io.homeDir, fetchImpl: io.fetchImpl, renewOnExpiry: options.renew });
+    const [{ baseUrl, extraCookies }, { keepAliveOnce }] = await Promise.all([loadSite(), import("./keepalive.js")]);
+    const result = await keepAliveOnce(baseUrl, {
+      homeDir: io.homeDir,
+      fetchImpl: io.fetchImpl,
+      extraCookies,
+      renewOnExpiry: options.renew,
+    });
     await runtime.output(result, () => formatKeepaliveResult(result), options);
   });
 
@@ -1267,12 +1292,12 @@ export function buildProgram(io: CliIO = {}): Command {
       { summary: `Install the Moodle session keepalive agent${options.interval ? ` with a ${options.interval}-minute interval` : ""}.` },
       { yes: Boolean(globals.yes), dryRun: Boolean(globals.dryRun), interactive: human() },
     )) return;
-    const [baseUrl, { getAuthenticatedSessionWithBrowserFallback }, { installKeepalive }] = await Promise.all([
-      runtime.baseUrl(),
+    const [{ baseUrl, extraCookies }, { getAuthenticatedSessionWithBrowserFallback }, { installKeepalive }] = await Promise.all([
+      loadSite(),
       import("./auth.js"),
       import("./keepalive.js"),
     ]);
-    await getAuthenticatedSessionWithBrowserFallback(baseUrl, { env: io.env, homeDir: io.homeDir, fetch: io.fetchImpl, noCache: true, nonInteractive: true, captureMobileToken: true });
+    await getAuthenticatedSessionWithBrowserFallback(baseUrl, { env: io.env, homeDir: io.homeDir, fetch: io.fetchImpl, extraCookies, noCache: true, nonInteractive: true, captureMobileToken: true });
     await (await import("./read-cache.js")).clearFileReadCache(io.homeDir);
     const result = await installKeepalive({ homeDir: io.homeDir, intervalMinutes: options.interval });
     await runtime.output(result, () => `Keepalive installed: renews every ${result.interval_minutes} min\nAgent: ${result.plist_path}\nLog: ${result.log_path}`, options);
@@ -1732,10 +1757,12 @@ function pickUnit(io: CliIO, ui: Ui, args: readonly string[] = []): ArgumentFill
   };
 
   async function selectUnit(spin: ReturnType<Ui["spinner"]>): Promise<string> {
-    const [{ loadConfig }, { createMoodleClient }] = await Promise.all([import("./config.js"), import("./client.js")]);
-    const { baseUrl } = await loadConfig({ env: io.env, cwd: io.cwd, homeDir: io.homeDir, stdin: io.stdin, stderr: (io.stderr ?? process.stderr) as NodeJS.WritableStream, fetch: io.fetchImpl });
+    const [{ loadConfig }, { createMoodleClient }, { parseSiteCookies }] = await Promise.all([import("./config.js"), import("./client.js"), import("./extra-cookies.js")]);
+    const loaded = await loadConfig({ env: io.env, cwd: io.cwd, homeDir: io.homeDir, stdin: io.stdin, stderr: (io.stderr ?? process.stderr) as NodeJS.WritableStream, fetch: io.fetchImpl });
+    const { baseUrl } = loaded;
     const client = await createMoodleClient(baseUrl, {
       env: io.env,
+      extraCookies: parseSiteCookies(loaded.cookies, baseUrl),
       fetchImpl: io.fetchImpl,
       homeDir: io.homeDir,
       enableReadCache: !io.fetchImpl || io.homeDir !== undefined,
