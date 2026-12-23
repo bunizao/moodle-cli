@@ -578,7 +578,8 @@ export interface MoodlePageError {
   code?: string;
 }
 
-const UNWANTED_CELL_TAGS = new Set(["SCRIPT", "STYLE"]);
+// The parser keeps what is inside a noscript as text, tags included.
+const UNWANTED_CELL_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT"]);
 const UNWANTED_CELL_CLASSES = new Set(["action-menu", "dropdown", "hidden", "accesshide", "userinitials"]);
 const BLOCK_BREAK_TAGS = new Set(["BR", "P", "DIV", "LI", "TR", "H1", "H2", "H3", "H4", "H5", "H6"]);
 const UNWANTED_ERROR_CLASSES = new Set(["close", "errorcode", "stacktrace", "debuginfo", "backtrace"]);
@@ -1042,7 +1043,9 @@ export function parseAssignmentHtml(html: string | HTMLElement, assignmentId: nu
   const feedbackTable = feedback ? tableCellLookup(feedback) : null;
   const feedbackFiles = feedback ? parseFeedbackFiles(feedback, baseUrl) : [];
   const criteria = feedback ? parseFeedbackCriteria(feedback) : [];
-  const feedbackComments = feedbackTable ? lookupTableValue(feedbackTable, "Feedback comments", labels) : "";
+  // Moodle cuts a long comment short and puts the whole one after it, in a box that a click opens.
+  const wholeComment = feedback?.querySelector("[class*=full_assignfeedback_comments_]");
+  const feedbackComments = wholeComment ? blockText(wholeComment) : feedbackTable ? lookupTableValue(feedbackTable, "Feedback comments", labels) : "";
   const introHtml = root.querySelector("#intro")?.innerHTML ?? "";
   return {
     id: assignmentId,
