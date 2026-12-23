@@ -297,6 +297,18 @@ describe("MoodleClient course/activity modules", () => {
     ]);
   });
 
+  it("reads a long feedback comment once, without the link Moodle hides in front of it", () => {
+    const cell = `<div class="box py-3 boxaligncenter plugincontentsummary summary_assignfeedback_comments_7"><i class="icon fa fa-plus" title="View full"></i>
+      <noscript><a href="${BASE_URL}/mod/assign/view.php?id=31&amp;plugin=comments&amp;action=viewpluginassignfeedback" class="" ><i class="icon" title="View feedback" role="img"></i></a></noscript>Clear argument. Cite the...</div>
+      <div class="box py-3 boxaligncenter hidefull full_assignfeedback_comments_7"><i class="icon fa fa-minus" title="View summary"></i><div class="no-overflow"><p>Clear argument.</p><p>Cite the lecture notes next time.</p></div></div>`;
+    const page = (value: string) => fixture("assign-graded.html").replace('<div class="text_to_html">Clear argument.<br />Cite the lecture notes next time.</div>', value);
+    const graded = parseAssignmentHtml(page(cell), 31, BASE_URL);
+    expect(graded.feedback_comments).toBe("Clear argument. Cite the lecture notes next time.");
+    expect(graded.feedback?.comments).toBe(graded.feedback_comments);
+    // A summary with nothing after it is all there is.
+    expect(parseAssignmentHtml(page(cell.slice(0, cell.indexOf("</div>") + 6)), 31, BASE_URL).feedback_comments).toBe("Clear argument. Cite the...");
+  });
+
   it("reads a short answer from the review's read-only input", () => {
     const html = fixture("quiz-review.html").replace(
       /<div id="question-1-3" class="que truefalse[\s\S]*?<div class="answer">[\s\S]*?<\/div>/u,
