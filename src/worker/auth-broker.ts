@@ -1,3 +1,5 @@
+import { autoConnectPolicy } from "@bunizao/cli-kit/auto-connect";
+
 import { createBrowserRunLogin, type BrowserRunBinding, type LoginBrowser } from "./browser-login.js";
 import type { DurableObjectNamespaceLike } from "./http.js";
 import { AUTHORIZE_PATH, createOAuthRouter, LOGIN_PATH, randomSecret, type AccessGrant, type OAuthRouter, type OAuthStorage, type PairingIssue } from "./oauth.js";
@@ -17,6 +19,9 @@ export interface AuthBrokerEnv {
   EXPECTED_HOST?: string;
   SESSION_SYNC_TOKEN_DIGEST?: string;
   OAUTH_ALLOWED_REDIRECT_HOSTS?: string;
+  /** Claude auto-connect: the organization's issuer URL and the owner's Claude address. */
+  AUTO_CONNECT_ISSUER?: string;
+  AUTO_CONNECT_EMAIL?: string;
   MOODLE_ORIGIN?: string;
   BROWSER?: BrowserRunBinding;
   SESSION_BROKER?: DurableObjectNamespaceLike;
@@ -138,6 +143,7 @@ export class AuthBroker {
       issuer,
       owner,
       now: this.now,
+      autoConnect: autoConnectPolicy(this.env),
       ...(allowedRedirectHosts ? { allowedRedirectHosts } : {}),
     });
     return { router, owner };
