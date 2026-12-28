@@ -1,11 +1,11 @@
 {
-  "name": "moodle-cli-mcp",
+  "name": "mcp-moodle",
   "version": "0.1.0",
   "description": "Local MCP server for Moodle. Starts the server that ships in moodle-cli.",
   "license": "MIT",
   "type": "module",
   "bin": {
-    "moodle-cli-mcp": "index.js"
+    "mcp-moodle": "index.js"
   },
   "files": [
     "index.js"
@@ -19,7 +19,7 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/bunizao/moodle-cli.git",
-    "directory": "packages/moodle-cli-mcp"
+    "directory": "packages/mcp-moodle"
   },
   "homepage": "https://github.com/bunizao/moodle-cli#readme",
   "bugs": {

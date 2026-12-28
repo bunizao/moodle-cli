@@ -14,7 +14,7 @@ if (args.includes("--version") || args.includes("-V")) {
 }
 if (args.some((arg) => arg !== "--stdio")) {
   const help = args.includes("--help") || args.includes("-h");
-  console.error("moodle-cli-mcp starts the local Moodle MCP server over stdio and takes no commands.\nTo sign in or deploy a remote server, install the CLI: npm install -g moodle-cli");
+  console.error("mcp-moodle starts the local Moodle MCP server over stdio and takes no commands.\nTo sign in or deploy a remote server, install the CLI: npm install -g moodle-cli");
   process.exit(help ? 0 : 2);
 }
 const bin = join(dirname(manifestPath), manifest.bin["moodle"]);

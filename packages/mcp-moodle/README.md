@@ -1,4 +1,4 @@
-# moodle-cli-mcp
+# mcp-moodle
 
 MCP server for [Moodle](https://moodle.org): deadlines, grades, files and forums for your AI agent. This package starts the server that ships in [moodle-cli](https://github.com/bunizao/moodle-cli), the same as `moodle mcp serve`.
 
@@ -16,12 +16,12 @@ Then add the server to your MCP client:
 ```json
 {
   "mcpServers": {
-    "moodle": { "command": "npx", "args": ["-y", "moodle-cli-mcp"] }
+    "moodle": { "command": "npx", "args": ["-y", "mcp-moodle"] }
   }
 }
 ```
 
-In Claude Code: `claude mcp add moodle -- npx -y moodle-cli-mcp`
+In Claude Code: `claude mcp add moodle -- npx -y mcp-moodle`
 
 The npm package named `moodle-mcp` is a different project.
 
