@@ -1,0 +1,29 @@
+# mcp-moodle
+
+MCP server for [Moodle](https://moodle.org): deadlines, grades, files and forums for your AI agent. This package starts the server that ships in [moodle-cli](https://github.com/bunizao/moodle-cli), the same as `moodle mcp serve`.
+
+## Set up
+
+Sign in to Moodle once:
+
+```bash
+npm install -g moodle-cli
+moodle auth login
+```
+
+Then add the server to your MCP client:
+
+```json
+{
+  "mcpServers": {
+    "moodle": { "command": "npx", "args": ["-y", "mcp-moodle"] }
+  }
+}
+```
+
+In Claude Code: `claude mcp add moodle -- npx -y mcp-moodle`
+
+The npm package named `moodle-mcp` is a different project.
+
+- [Docs](https://unicorn.tuuhub.com/docs/moodle/mcp-server), including a private remote server for Claude and ChatGPT on the web
+- [Source and issues](https://github.com/bunizao/moodle-cli)
