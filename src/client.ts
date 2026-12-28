@@ -1,4 +1,5 @@
 import { getAuthenticatedSession, type AuthOptions, type AuthenticatedSession } from "./auth.js";
+import { mergeExtraCookies, type ExtraCookie } from "./extra-cookies.js";
 import {
   MoodleClientCore,
   type MoodleClientCoreOptions,
@@ -80,9 +81,10 @@ export async function createMoodleClient(
     noCache: options.noCache,
     encryptionKey: options.encryptionKey,
   };
+  const configuredCookies = options.extraCookies ?? [];
   const authOptions = { ...options, fetch: options.fetch ?? options.fetchImpl };
   const persistence = persistenceCallbacks(baseUrl, cacheOptions);
-  const onLoginRequired = async () => authToClientSession(await getAuthenticatedSession(baseUrl, authOptions));
+  const onLoginRequired = async () => authToClientSession(await getAuthenticatedSession(baseUrl, authOptions), configuredCookies);
   const now = (options.now ?? Date.now)();
   const env = options.env ?? process.env;
   const cacheEligible = options.enableReadCache ?? (!options.fetchImpl || options.homeDir !== undefined);
@@ -109,6 +111,7 @@ export async function createMoodleClient(
       return new MoodleClient(baseUrl, {
         fetchImpl: options.fetchImpl,
         cookie: { name: cached.cookieName, value: cached.cookieValue },
+        extraCookies: mergeExtraCookies(configuredCookies, cached.capturedCookies),
         sesskey: cached.sesskey,
         userid: cached.userid,
         userInfo: cached.user,
@@ -126,11 +129,12 @@ export async function createMoodleClient(
   // account, the dashboard profile; a fresh sign-in should not relearn either.
   // Read it before signing in, because sign-in overwrites the cache file.
   const stale = options.noCache ? null : await readCachedSession(baseUrl, { ...cacheOptions, allowExpired: true }).catch(() => null);
-  const session = authToClientSession(await getAuthenticatedSession(baseUrl, authOptions));
+  const session = authToClientSession(await getAuthenticatedSession(baseUrl, authOptions), configuredCookies);
   const sameUser = stale?.userid === session.pageContext.user_info.userid;
   return new MoodleClient(baseUrl, {
     fetchImpl: options.fetchImpl,
     cookie: session.cookie,
+    extraCookies: session.extraCookies,
     pageContext: stale?.user && sameUser
       ? { ...session.pageContext, user_info: stale.user }
       : session.pageContext,
@@ -169,6 +173,7 @@ function persistenceCallbacks(
         ...(sameUser && previous?.mobileToken ? { mobileToken: previous.mobileToken } : {}),
         ...(session.siteLabels ? { siteLabels: session.siteLabels } : sameUser && previous?.siteLabels ? { siteLabels: previous.siteLabels } : {}),
         ...(session.coursesCache ? { coursesCache: session.coursesCache } : sameUser && previous?.coursesCache ? { coursesCache: previous.coursesCache } : {}),
+        ...(previous?.capturedCookies?.length ? { capturedCookies: previous.capturedCookies } : {}),
         mobileServiceEnabled: previous?.mobileServiceEnabled,
         savedAt: (options.now ?? Date.now)(),
       }, options);
@@ -185,7 +190,8 @@ function persistenceCallbacks(
 
 function authToClientSession(
   auth: AuthenticatedSession,
-): { cookie: MoodleSessionCookie; pageContext: PageContext } {
+  configuredCookies: readonly ExtraCookie[],
+): { cookie: MoodleSessionCookie; pageContext: PageContext; extraCookies: ExtraCookie[] } {
   return {
     cookie: auth.cookie,
     pageContext: {
@@ -199,5 +205,6 @@ function authToClientSession(
         lang: "",
       },
     },
+    extraCookies: mergeExtraCookies(configuredCookies, auth.capturedCookies),
   };
 }

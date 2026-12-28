@@ -1,5 +1,6 @@
 import { runtimeCommand, selfCommand, runtimeSupportsCookies } from "./mcp/self-command.js";
 import { fetchWithSession } from "./session-fetch.js";
+import { mergeExtraCookies, type ExtraCookie } from "./extra-cookies.js";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { mkdir, rm, stat, writeFile } from "node:fs/promises";
@@ -59,6 +60,7 @@ export interface KeepaliveOptions {
   fetchImpl?: typeof fetch;
   now?: () => number;
   renewOnExpiry?: boolean;
+  extraCookies?: ExtraCookie[];
   authenticate?: (baseUrl: string) => Promise<unknown>;
 }
 
@@ -79,6 +81,7 @@ export async function touchMoodleSession(
   sesskey: string,
   fetchImpl: typeof fetch = fetch,
   extend = true,
+  extraCookies: readonly ExtraCookie[] = [],
 ): Promise<TouchResult> {
   const methods = extend ? [FUNC_SESSION_TOUCH, FUNC_SESSION_TIME_REMAINING] : [FUNC_SESSION_TIME_REMAINING];
   const url = `${baseUrl.replace(/\/$/, "")}${AJAX_SERVICE_PATH}?sesskey=${encodeURIComponent(sesskey)}&info=${methods.join(",")}`;
@@ -91,7 +94,7 @@ export async function touchMoodleSession(
         cookie: `${cookie.name}=${cookie.value}`,
       },
       body: JSON.stringify(methods.map((methodname, index) => ({ index, methodname, args: {} }))),
-    }, baseUrl, cookie, fetchImpl);
+    }, baseUrl, cookie, fetchImpl, extraCookies);
   } catch {
     return { alive: null, timeRemainingSeconds: null };
   }
@@ -145,6 +148,8 @@ export async function keepAliveOnce(baseUrl: string, options: KeepaliveOptions =
         { name: session.cookieName, value: session.cookieValue },
         session.sesskey,
         options.fetchImpl ?? fetch,
+        true,
+        mergeExtraCookies(options.extraCookies, session.capturedCookies),
       );
   if (touch.alive === true) {
     await writeCachedSession({ ...session, savedAt: (options.now ?? Date.now)() }, { homeDir: options.homeDir });
@@ -172,6 +177,7 @@ export async function keepAliveOnce(baseUrl: string, options: KeepaliveOptions =
         fetch: options.fetchImpl,
         noCache: true,
         now: options.now,
+        extraCookies: options.extraCookies,
         // Background runs must never block on an interactive browser login.
         nonInteractive: true,
       }));
@@ -195,7 +201,10 @@ async function renewViaMobileToken(
 ): Promise<KeepaliveRunResult | null> {
   // A network fault mid-mint is not a dead token; treat it as "cannot renew now"
   // and let the caller fall back rather than crashing the keepalive tick.
-  const result = await mintValidatedSession(baseUrl, session, { fetch: options.fetchImpl }).catch(() => null);
+  const result = await mintValidatedSession(baseUrl, session, {
+    fetch: options.fetchImpl,
+    extraCookies: options.extraCookies,
+  }).catch(() => null);
   if (!result) return null;
 
   await writeCachedSession(
@@ -243,6 +252,7 @@ export async function getAuthStatus(baseUrl: string, options: KeepaliveOptions =
         session.sesskey,
         options.fetchImpl ?? fetch,
         false,
+        mergeExtraCookies(options.extraCookies, session.capturedCookies),
       );
   return {
     base_url: baseUrl,

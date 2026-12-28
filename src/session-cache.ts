@@ -40,6 +40,8 @@ export interface CachedSession {
   // cached so we neither re-probe a known-unsupported site nor keep trying to
   // capture a token it will never grant.
   mobileServiceEnabled?: boolean;
+  // Challenge cookies the browser held for this site, reused on later requests.
+  capturedCookies?: Array<{ name: string; value: string }>;
 }
 
 export interface SessionCacheOptions {
@@ -208,6 +210,7 @@ function parseCachedSession(raw: string): CachedSession | null {
     return null;
   }
 
+  const capturedCookies = parseCapturedCookies(session.capturedCookies);
   return {
     baseUrl: session.baseUrl,
     cookieName: session.cookieName,
@@ -227,7 +230,18 @@ function parseCachedSession(raw: string): CachedSession | null {
       ? { mobileToken: { wstoken: session.mobileToken.wstoken, ...(typeof session.mobileToken.privatetoken === "string" ? { privatetoken: session.mobileToken.privatetoken } : {}) } }
       : {}),
     ...(typeof session.mobileServiceEnabled === "boolean" ? { mobileServiceEnabled: session.mobileServiceEnabled } : {}),
+    ...(capturedCookies ? { capturedCookies } : {}),
   };
+}
+
+function parseCapturedCookies(value: unknown): Array<{ name: string; value: string }> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const cookies: Array<{ name: string; value: string }> = [];
+  for (const entry of value) {
+    if (!isRecord(entry) || typeof entry.name !== "string" || typeof entry.value !== "string") return undefined;
+    cookies.push({ name: entry.name, value: entry.value });
+  }
+  return cookies;
 }
 
 function sameBaseUrl(left: string, right: string): boolean {
